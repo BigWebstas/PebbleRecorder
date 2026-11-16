@@ -3,10 +3,10 @@ package com.pebblerecorder.app.settings
 import android.content.Context
 import android.net.Uri
 import com.pebblerecorder.app.recording.RecordingEntry
+import com.pebblerecorder.app.recording.RecordingBackup
 import com.pebblerecorder.app.recording.RecordingExport
 import com.pebblerecorder.app.recording.RecordingFormat
 import com.pebblerecorder.app.recording.RecordingLog
-import com.pebblerecorder.app.transcription.TranscriptFiles
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -40,11 +40,10 @@ object BackupArchive {
                 JSONArray(entries.map { RecordingLog.toJson(it.copy(audioUri = null, transcriptUri = null)) }).toString(),
             )
             for (entry in entries) {
-                val text = entry.transcriptUri?.let { TranscriptFiles.read(context, Uri.parse(it)) } ?: entry.text
+                val text = RecordingExport.transcriptText(context, entry)
                 if (text != null) zip.putText(TRANSCRIPTS + safe(entry.name), text)
                 if (includeAudio) {
-                    val input = entry.audioUri?.let { runCatching { context.contentResolver.openInputStream(Uri.parse(it)) }.getOrNull() }
-                        ?: continue
+                    val input = RecordingExport.openAudio(context, entry.name, entry.audioUri) ?: continue
                     input.use {
                         zip.putNextEntry(ZipEntry(AUDIO + safe(entry.name)))
                         it.copyTo(zip)
@@ -86,7 +85,9 @@ object BackupArchive {
                         val file = safe(name.substringAfter('/'))
                         val entry = restored[file] ?: listed.firstOrNull { it.name == file } ?: continue
                         val uri = if (isAudio) deliverAudio(context, zip, file) else {
-                            RecordingExport.deliverText(context, file, zip.readBytes().toString(Charsets.UTF_8))
+                            val text = zip.readBytes().toString(Charsets.UTF_8)
+                            RecordingBackup.keepTranscript(context, file, text)
+                            RecordingExport.deliverText(context, file, text)
                         }
                         restored[file] = if (isAudio) entry.copy(audioUri = uri?.toString()) else entry.copy(transcriptUri = uri?.toString())
                     }
@@ -103,7 +104,10 @@ object BackupArchive {
         val temp = File(context.cacheDir, name)
         return try {
             temp.outputStream().use { zip.copyTo(it) }
-            RecordingExport.deliver(context, temp, name, RecordingFormat.mimeTypeOf(name))
+            val uri = RecordingExport.deliver(context, temp, name, RecordingFormat.mimeTypeOf(name))
+            // Keep the private copy too, like any recording, so it can be re-transcribed.
+            RecordingBackup.keep(context, temp, name)
+            uri
         } finally {
             temp.delete()
         }
