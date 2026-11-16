@@ -48,6 +48,7 @@ import com.pebblerecorder.app.connectivity.AvailableUpdate
 import com.pebblerecorder.app.connectivity.PebbleListenerService
 import com.pebblerecorder.app.connectivity.WatchProtocol
 import com.pebblerecorder.app.connectivity.UpdateChecker
+import com.pebblerecorder.app.recording.RecordingExport
 import com.pebblerecorder.app.recording.RecordingFormat
 import com.pebblerecorder.app.recording.RecordingQuality
 import com.pebblerecorder.app.recording.RecordingLog
@@ -62,7 +63,7 @@ import com.pebblerecorder.app.recording.MicProblem
 import com.pebblerecorder.app.recording.RecordingStatus
 import com.pebblerecorder.app.recording.micSpectrum
 import com.pebblerecorder.app.settings.GeminiPrefs
-import com.pebblerecorder.app.settings.SettingsBackup
+import com.pebblerecorder.app.settings.BackupArchive
 import com.pebblerecorder.app.settings.SummaryProvider
 import com.pebblerecorder.app.settings.TranscriptionEngine
 import com.pebblerecorder.app.settings.TranscriptionPrefs
@@ -85,6 +86,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -119,28 +121,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val exportSettings = registerForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json"),
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip"),
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                contentResolver.openOutputStream(uri)?.use { it.write(SettingsBackup.export(this).toByteArray()) }
-            }.onSuccess { Toast.makeText(this, R.string.settings_exported, Toast.LENGTH_SHORT).show() }
+            lifecycleScope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        contentResolver.openOutputStream(uri)?.use { BackupArchive.write(this@MainActivity, it, backupIncludesAudio) }
+                    }.isSuccess
+                }
+                if (ok) Toast.makeText(this@MainActivity, R.string.settings_exported, Toast.LENGTH_SHORT).show()
+            }
         }
     }
+    private var backupIncludesAudio = true
 
     private val importSettings = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            val json = runCatching {
-                contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-            }.getOrNull()
-            val restored = json?.let { SettingsBackup.import(this, it) }
-            if (restored == null) {
-                Toast.makeText(this, R.string.settings_import_failed, Toast.LENGTH_LONG).show()
-            } else {
-                Toast.makeText(this, getString(R.string.settings_imported, restored), Toast.LENGTH_SHORT).show()
-                recreate() // so every control shows the restored values
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { contentResolver.openInputStream(uri)?.use { BackupArchive.restore(this@MainActivity, it) } }.getOrNull()
+                }
+                if (result?.settings == null) {
+                    Toast.makeText(this@MainActivity, R.string.settings_import_failed, Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(
+                        this@MainActivity, getString(R.string.settings_imported, result.settings, result.recordings), Toast.LENGTH_SHORT,
+                    ).show()
+                    recreate() // so every control shows the restored values
+                }
             }
         }
     }
@@ -529,7 +540,24 @@ class MainActivity : AppCompatActivity() {
         setUpMicExtras()
         setUpAutoDelete()
         findViewById<Button>(R.id.export_settings_button).setOnClickListener {
-            exportSettings.launch("pebblerecorder-settings.json")
+            backupIncludesAudio = true
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.export_settings_button)
+                .setMultiChoiceItems(arrayOf(getString(R.string.backup_include_audio)), booleanArrayOf(true)) { _, _, checked ->
+                    backupIncludesAudio = checked
+                }
+                .setPositiveButton(R.string.ok) { _, _ -> exportSettings.launch("pebblerecorder-backup.zip") }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
+        findViewById<Button>(R.id.reexport_button).setOnClickListener { button ->
+            button.isEnabled = false
+            Toast.makeText(this, R.string.reexport_running, Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                val r = withContext(Dispatchers.IO) { RecordingExport.reexportAll(this@MainActivity) }
+                button.isEnabled = true
+                Toast.makeText(this@MainActivity, getString(R.string.reexport_done, r.exported, r.skipped, r.failed), Toast.LENGTH_LONG).show()
+            }
         }
         findViewById<Button>(R.id.import_settings_button).setOnClickListener {
             importSettings.launch(arrayOf("application/json", "text/plain", "*/*"))
