@@ -11,6 +11,8 @@ import java.io.IOException
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,8 +65,14 @@ object GeminiTranscriber {
             TranscriptionStatus.transcoding(0)
             val chunks = try {
                 withContext(Dispatchers.Default) {
-                    AudioTranscoder.split(context, audioUri, dir, TranscriptionStatus::transcoding)
+                    // Checked at each percent, so cancelling stops the re-encoding within moments.
+                    AudioTranscoder.split(context, audioUri, dir) { percent ->
+                        TranscriptionStatus.transcoding(percent)
+                        ensureActive()
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Could not prepare the recording for Gemini", e)
                 return Result.failure(IllegalStateException("Could not prepare the long recording for Gemini: ${e.message}", e))
@@ -95,21 +103,21 @@ object GeminiTranscriber {
         bookmarks: List<Int>,
         part: PartInfo?,
     ): Result<String> =
-        withContext(Dispatchers.IO) {
+        cancellableIo { guard ->
             try {
                 val apiKey = GeminiPrefs.getApiKey(context)
-                    ?: return@withContext Result.failure(IllegalStateException("No Gemini API key configured"))
+                    ?: return@cancellableIo Result.failure(IllegalStateException("No Gemini API key configured"))
 
                 // Check before reading: a long recording can be tens of MB, and there's no point
                 // pulling it into memory only to refuse it.
                 checkSize(sizeOf(context, audioUri), MAX_INLINE_AUDIO_BYTES.toLong(), "Gemini")
-                    ?.let { return@withContext Result.failure(it) }
+                    ?.let { return@cancellableIo Result.failure(it) }
 
                 val audioBytes = context.contentResolver.openInputStream(audioUri)?.use { it.readBytes() }
-                    ?: return@withContext Result.failure(IllegalStateException("Could not read recording"))
+                    ?: return@cancellableIo Result.failure(IllegalStateException("Could not read recording"))
 
                 checkSize(audioBytes.size.toLong(), MAX_INLINE_AUDIO_BYTES.toLong(), "Gemini")
-                    ?.let { return@withContext Result.failure(it) }
+                    ?.let { return@cancellableIo Result.failure(it) }
 
                 val requestBody = buildRequestBody(
                     audioBytes,
@@ -118,9 +126,9 @@ object GeminiTranscriber {
                     part,
                 )
                 val (responseCode, responseBody) = try {
-                    postToGemini(apiKey, requestBody)
+                    postToGemini(apiKey, requestBody, guard)
                 } catch (e: IOException) {
-                    return@withContext Result.failure(
+                    return@cancellableIo Result.failure(
                         RetryableTranscriptionException("Network error calling Gemini API", e),
                     )
                 }
@@ -129,7 +137,7 @@ object GeminiTranscriber {
                     val message = "Gemini API returned HTTP $responseCode: $responseBody"
                     // 429 (rate limited) and 5xx (server-side) are worth another try; other 4xx
                     // (bad request, bad key, quota exhausted) won't fix themselves.
-                    return@withContext Result.failure(
+                    return@cancellableIo Result.failure(
                         if (isRetryableStatus(responseCode)) {
                             RetryableTranscriptionException(message)
                         } else {
@@ -203,8 +211,9 @@ object GeminiTranscriber {
         }
     }
 
-    private fun postToGemini(apiKey: String, requestBody: String): Pair<Int, String> {
+    private fun postToGemini(apiKey: String, requestBody: String, guard: ConnectionGuard): Pair<Int, String> {
         val connection = URL(API_URL).openConnection() as HttpsURLConnection
+        guard.track(connection)
         try {
             connection.requestMethod = "POST"
             connection.setRequestProperty("Content-Type", "application/json")

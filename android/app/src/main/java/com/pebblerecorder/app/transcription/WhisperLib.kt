@@ -11,6 +11,9 @@ internal object WhisperLib {
 
     @JvmStatic external fun free(handle: Long)
 
+    /** True stops a [transcribe] in progress (it then returns null); false re-arms for the next one. */
+    @JvmStatic external fun setCancelled(cancelled: Boolean)
+
     const val SPEAKER_TURN_MARKER = "[SPEAKER_TURN]"
 
     /**

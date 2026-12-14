@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <string>
+#include <atomic>
 #include <vector>
 
 #include "whisper.h"
@@ -12,6 +13,13 @@
 namespace {
 
 // whisper_full reports progress on the calling thread, so the JNIEnv from the JNI call stays valid.
+// Set from Kotlin to stop a run in progress; whisper polls it between its steps.
+std::atomic<bool> cancelRequested{false};
+
+bool shouldAbort(void *) {
+    return cancelRequested.load();
+}
+
 struct ProgressTarget {
     JNIEnv *env;
     jobject callback;
@@ -42,7 +50,12 @@ Java_com_pebblerecorder_app_transcription_WhisperLib_free(JNIEnv *, jclass, jlon
     whisper_free(reinterpret_cast<whisper_context *>(handle));
 }
 
-// Returns the transcript, or null if whisper failed.
+JNIEXPORT void JNICALL
+Java_com_pebblerecorder_app_transcription_WhisperLib_setCancelled(JNIEnv *, jclass, jboolean cancelled) {
+    cancelRequested.store(cancelled);
+}
+
+// Returns the transcript, or null if whisper failed (or was cancelled).
 JNIEXPORT jstring JNICALL
 Java_com_pebblerecorder_app_transcription_WhisperLib_transcribe(
         JNIEnv *env, jclass, jlong handle, jshortArray samples, jint length, jint threads, jboolean diarize, jobject progress) {
@@ -59,6 +72,7 @@ Java_com_pebblerecorder_app_transcription_WhisperLib_transcribe(
     params.no_context = true;
     params.tdrz_enable = diarize;
     ProgressTarget target{env, progress, env->GetMethodID(env->GetObjectClass(progress), "onProgress", "(I)V")};
+    params.abort_callback = shouldAbort;
     params.progress_callback = onProgress;
     params.progress_callback_user_data = &target;
 

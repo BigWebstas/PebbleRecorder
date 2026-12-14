@@ -182,6 +182,11 @@ class MainActivity : AppCompatActivity() {
             findViewById(R.id.recordings_empty),
             findViewById(R.id.recordings_search_layout),
             findViewById(R.id.recordings_search),
+            findViewById(R.id.recordings_filters),
+            findViewById(R.id.sort_chip),
+            findViewById(R.id.filter_tag_chip),
+            findViewById(R.id.filter_quality_chip),
+            findViewById(R.id.filter_place_chip),
             findViewById(R.id.recordings_storage_bar),
             findViewById(R.id.recordings_storage_text),
         )
@@ -273,12 +278,19 @@ class MainActivity : AppCompatActivity() {
         // "Transcribing… 42% · 00:12" with a bar while the on-device engine works on a recording.
         val transcriptionText = findViewById<TextView>(R.id.transcription_text)
         val transcriptionBar = findViewById<LinearProgressIndicator>(R.id.transcription_progress)
+        val transcriptionCancel = findViewById<View>(R.id.transcription_cancel)
         lifecycleScope.launch {
             TranscriptionStatus.active.collectLatest { active ->
                 val visibility = if (active == null) View.GONE else View.VISIBLE
                 transcriptionText.visibility = visibility
                 transcriptionBar.visibility = visibility
+                transcriptionCancel.visibility = visibility
                 if (active == null) return@collectLatest
+                transcriptionCancel.setOnClickListener {
+                    transcriptionCancel.isEnabled = false
+                    PebbleListenerService.cancelTranscription(this@MainActivity, active.name)
+                }
+                transcriptionCancel.isEnabled = true
                 if (active.percent == null) {
                     transcriptionBar.isIndeterminate = true
                 } else {

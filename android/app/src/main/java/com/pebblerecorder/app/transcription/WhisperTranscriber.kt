@@ -4,6 +4,7 @@ import android.content.Context
 import com.pebblerecorder.app.settings.TranscriptionPrefs
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 // 16 kHz samples in 30 minutes.
@@ -26,6 +27,9 @@ object WhisperTranscriber {
             WhisperModels.isDownloaded(context, WhisperModel.TINY)
         ) WhisperModel.TINY else selected
 
+    /** Stops the run in progress, if any; the cancelled job then ends at its next check. */
+    fun cancel() = WhisperLib.setCancelled(true)
+
     suspend fun transcribe(context: Context, audio: File): Result<String> =
         withContext(Dispatchers.Default) {
             runCatching {
@@ -34,9 +38,13 @@ object WhisperTranscriber {
                     "The ${selected.label} Whisper model isn't downloaded"
                 }
                 synchronized(lock) {
+                    // A cancel that arrived while this was waiting for its turn left the flag set.
+                    WhisperLib.setCancelled(false)
+                    ensureActive()
                     TranscriptionStatus.begin(audio.name)
                     try {
                         val pcm = AudioDecoder.decode(audio)
+                        ensureActive()
                         val length = SilenceTrimmer.trim(pcm.data, pcm.size)
                         val model = modelFor(context, selected, length)
                         val modelFile = WhisperModels.file(context, model)
