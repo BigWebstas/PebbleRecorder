@@ -67,20 +67,29 @@
                     android:layout_height="wrap_content"
                     android:gravity="center"
                     android:textStyle="bold" />
-            </LinearLayout>
 
-            <TextView
-                android:id="@+id/mic_indicator"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:drawablePadding="4dp"
-                android:gravity="center_vertical"
-                android:textAppearance="?attr/textAppearanceLabelLarge"
-                android:textColor="?attr/colorPrimary"
-                android:visibility="gone"
-                app:drawableStartCompat="@drawable/ic_mic"
-                app:drawableTint="?attr/colorPrimary" />
+                <!-- "Status: Idle  •  [icon] Phone mic": the separator shows only alongside the mic. -->
+                <TextView
+                    android:id="@+id/mic_separator"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginHorizontal="8dp"
+                    android:importantForAccessibility="no"
+                    android:text="@string/status_separator"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/mic_indicator"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:drawablePadding="4dp"
+                    android:gravity="center_vertical"
+                    android:textAppearance="?attr/textAppearanceLabelLarge"
+                    android:textColor="?attr/colorPrimary"
+                    android:visibility="gone"
+                    app:drawableStartCompat="@drawable/ic_mic"
+                    app:drawableTint="?attr/colorPrimary" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/recording_progress_text"

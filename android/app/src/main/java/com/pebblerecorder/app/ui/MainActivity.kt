@@ -270,6 +270,7 @@ class MainActivity : AppCompatActivity() {
         // (Blue Yeti)" or, for the phone's own, "Phone mic · bottom". Updates live as Android
         // switches mics.
         val micIndicator = findViewById<TextView>(R.id.mic_indicator)
+        val micSeparator = findViewById<View>(R.id.mic_separator)
         lifecycleScope.launch {
             RecordingStatus.mic.collect {
                 // A mic was plugged in or out: offer it in (or drop it from) the settings list.
@@ -289,6 +290,7 @@ class MainActivity : AppCompatActivity() {
                     else -> builtInMicText(mic.positions)
                 }
                 micIndicator.visibility = if (text == null) View.GONE else View.VISIBLE
+                micSeparator.visibility = micIndicator.visibility
                 micIndicator.text = text
                 micIndicator.setCompoundDrawablesRelativeWithIntrinsicBounds(micIcon(mic?.kind), 0, 0, 0)
                 val color = if (alert != null) alertColor else normalColor

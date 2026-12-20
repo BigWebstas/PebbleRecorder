@@ -73,6 +73,8 @@
     <string name="pause_button">Pause</string>
     <string name="resume_button">Resume</string>
     <string name="status_label">Status: %1$s</string>
+    <!-- Separates the status from the mic in use on the same line. -->
+    <string name="status_separator" translatable="false">•</string>
     <string name="status_idle">Idle</string>
     <string name="status_recording">Recording</string>
     <string name="status_paused">Paused</string>
