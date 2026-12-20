@@ -1,0 +1,1 @@
+Record with external mics (wired, USB, Bluetooth), shown on the phone and watch. With a two-transmitter receiver like the DJI Mic Mini in stereo mode, transcripts can name each speaker by mic. Warnings when the external mic drops out. Tag recordings, sort and filter the list, and auto-tag from the summary. Cancel a transcription. Fixes running out of memory on long recordings.
