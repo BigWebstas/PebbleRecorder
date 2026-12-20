@@ -13,7 +13,10 @@ private const val FORMAT_VERSION = 1
 object SettingsBackup {
     // Preferences file -> the keys in it that are safe to export.
     internal val EXPORTED: Map<String, Set<String>> = mapOf(
-        "recording_prefs" to setOf("format", "quality", "mic", "max_minutes", "silence_minutes", "auto_delete_days"),
+        "recording_prefs" to setOf(
+            "format", "quality", "mic", "max_minutes", "silence_minutes", "auto_delete_days",
+            "speaker_channels", "channel_name_1", "channel_name_2", "dropout_warnings",
+        ),
         "quiet_mode" to setOf("enabled"),
         "watch" to setOf("touch_enabled"),
         "webhook_prefs" to setOf("enabled"),

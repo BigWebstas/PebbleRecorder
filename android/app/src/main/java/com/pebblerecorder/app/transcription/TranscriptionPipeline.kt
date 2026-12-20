@@ -332,12 +332,33 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
         file: File,
         engine: TranscriptionEngine = TranscriptionPrefs.engine(context),
         bookmarks: List<Int> = emptyList(),
-    ): Result<String> =
-        when (engine) {
-            TranscriptionEngine.GEMINI -> tracked(file, "Gemini") { GeminiTranscriber.transcribe(context, uri, bookmarks) }
+    ): Result<String> {
+        val channels = if (engine == TranscriptionEngine.OPENAI) null else speakerChannels(file)
+        val labels = RecordingSettings.channelLabels(context)
+        return when (engine) {
+            TranscriptionEngine.GEMINI -> tracked(file, "Gemini") {
+                GeminiTranscriber.transcribe(context, uri, bookmarks, channels?.let { SpeakerTimeline(it.turns(), labels) })
+            }
+            // OpenAI's transcription models don't label speakers at all, so there's nothing to steer.
             TranscriptionEngine.OPENAI -> tracked(file, "OpenAI") { OpenAiTranscriber.transcribe(context, uri) }
-            TranscriptionEngine.WHISPER -> WhisperTranscriber.transcribe(context, file)
+            TranscriptionEngine.WHISPER -> WhisperTranscriber.transcribe(context, file, channels, labels)
         }
+    }
+
+    /**
+     * How loud each channel is over time, if speaker channels are on and [file] holds two genuinely
+     * different channels (one person per mic); null otherwise, and the engine labels speakers its own way.
+     */
+    private suspend fun speakerChannels(file: File): ChannelActivity? {
+        if (!RecordingSettings.speakerChannels(context) || AudioDecoder.channelCount(file) != 2) return null
+        return withContext(Dispatchers.Default) {
+            runCatching { AudioDecoder.meterChannels(file).result() }
+                .onFailure { Log.w(TAG, "Couldn't measure the channels of ${file.name}", it) }
+                .getOrNull()
+                ?.takeIf { it.isDistinct }
+                .also { Log.d(TAG, "Speaker channels for ${file.name}: ${if (it != null) "two mics" else "not usable"}") }
+        }
+    }
 
     /** Shows [file] as in progress with a cloud engine for as long as [block] runs. */
     private suspend fun tracked(file: File, engine: String, block: suspend () -> Result<String>): Result<String> {

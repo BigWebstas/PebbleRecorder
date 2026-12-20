@@ -18,8 +18,11 @@ internal object WhisperLib {
 
     /**
      * Transcribes the first [length] of the 16 kHz mono 16-bit [samples] (with a diarizing [WhisperModel], [diarize] adds
-     * [SPEAKER_TURN_MARKER] where the speaker changes), reporting 0-100 to [progress]; null if whisper failed. */
-    @JvmStatic external fun transcribe(handle: Long, samples: ShortArray, length: Int, threads: Int, diarize: Boolean, progress: Progress): String?
+     * [SPEAKER_TURN_MARKER] where the speaker changes; with [timestamps], each segment is a line of its own
+     * starting `[[startMs endMs]]` - see [parseTimedSegments]), reporting 0-100 to [progress]; null if whisper failed. */
+    @JvmStatic external fun transcribe(
+        handle: Long, samples: ShortArray, length: Int, threads: Int, diarize: Boolean, timestamps: Boolean, progress: Progress,
+    ): String?
 
     /** Called from the transcribing thread as whisper works through the audio. */
     fun interface Progress {

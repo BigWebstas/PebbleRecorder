@@ -182,6 +182,23 @@
     <string name="mic_builtin">Built-in</string>
     <string name="mic_wired">Wired headset</string>
     <string name="mic_usb">USB</string>
+    <string name="mic_bluetooth">Bluetooth</string>
+    <!-- Shown under the recording status while an external microphone is (or will be) used, e.g. "External mic: USB (Blue Yeti)". -->
+    <string name="mic_external_indicator">External mic: %1$s</string>
+    <string name="speaker_channels_label">Label speakers by mic</string>
+    <string name="speaker_channels_summary">For two-transmitter receivers such as the DJI Mic Mini in stereo (S) mode: records each transmitter on its own channel, and the transcript names whoever\'s mic is louder. Works with on-device Whisper and Gemini.</string>
+    <string name="channel_name_1_hint">Transmitter 1 (left)</string>
+    <string name="channel_name_2_hint">Transmitter 2 (right)</string>
+    <string name="dropout_warnings_label">Warn when the external mic drops out</string>
+    <!-- Mic dropout warnings: on the main screen (indicator), and as a notification. -->
+    <string name="mic_lost_indicator">%1$s disconnected - recording on the phone\'s mic</string>
+    <string name="mic_silent_indicator">No sound from %1$s - check the transmitters</string>
+    <string name="mic_lost_title">External mic disconnected</string>
+    <string name="mic_lost_text">%1$s dropped out. The recording carries on with the phone\'s mic.</string>
+    <string name="mic_silent_title">No sound from the external mic</string>
+    <string name="mic_silent_text">%1$s has been silent. A transmitter may be out of range or out of battery.</string>
+    <string name="mic_back_title">External mic back</string>
+    <string name="mic_back_text">Recording from %1$s again.</string>
     <string name="format_label">Format</string>
     <string name="format_aac">M4A (AAC)</string>
     <string name="format_opus">OGG (Opus)</string>

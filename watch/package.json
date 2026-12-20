@@ -29,7 +29,8 @@
       "LEVEL",
       "TOUCH_ENABLED",
       "NOTICE",
-      "LEVELS"
+      "LEVELS",
+      "MIC"
     ],
     "companionApp": {
       "android": {

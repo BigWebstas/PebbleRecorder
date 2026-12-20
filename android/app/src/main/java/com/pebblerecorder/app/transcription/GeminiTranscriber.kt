@@ -31,22 +31,27 @@ private const val API_URL = "https://generativelanguage.googleapis.com/v1beta/mo
 private const val MAX_OUTPUT_TOKENS = 32768
 private const val MAX_INLINE_AUDIO_BYTES = 19 * 1024 * 1024
 
+/** Who spoke when in a two-mic recording (see [ChannelActivity]), and what to call the left and right speaker. */
+internal class SpeakerTimeline(val turns: List<ChannelTurn>, val labels: List<String>)
+
 /** Sends a recorded file to the Gemini API and returns the transcript, or a failure with details. */
 object GeminiTranscriber {
 
     /** Transcribes [audioUri], retrying transient failures (see [withRetries]). */
-    suspend fun transcribe(
+    internal suspend fun transcribe(
         context: Context,
         audioUri: Uri,
         bookmarks: List<Int> = emptyList(),
+        speakers: SpeakerTimeline? = null,
     ): Result<String> {
         val size = sizeOf(context, audioUri)
         // Unknown size (-1) goes the direct way too; it's checked again once read.
         if (size <= MAX_INLINE_AUDIO_BYTES) {
             TranscriptionStatus.sending(1, 1)
-            return withRetries(TAG) { transcribeOnce(context, audioUri, bookmarks, null) }
+            val timeline = speakers?.let { channelTimeline(it.turns, it.labels) }
+            return withRetries(TAG) { transcribeOnce(context, audioUri, bookmarks, null, speakers, timeline) }
         }
-        return transcribeInChunks(context, audioUri, bookmarks)
+        return transcribeInChunks(context, audioUri, bookmarks, speakers)
     }
 
     /**
@@ -59,6 +64,7 @@ object GeminiTranscriber {
         context: Context,
         audioUri: Uri,
         bookmarks: List<Int>,
+        speakers: SpeakerTimeline?,
     ): Result<String> {
         val dir = File(context.cacheDir, "gemini-parts-${System.nanoTime()}").apply { mkdirs() }
         try {
@@ -84,7 +90,10 @@ object GeminiTranscriber {
                 val relative = ChunkPlanning.bookmarksIn(bookmarks, chunk.startSec, chunk.endSec)
                 TranscriptionStatus.sending(i + 1, chunks.size)
                 val part = PartInfo(i + 1, chunks.size, parts.lastOrNull()?.let { ChunkPlanning.tail(it) })
-                val text = withRetries(TAG) { transcribeOnce(context, Uri.fromFile(chunk.file), relative, part) }
+                val timeline = speakers?.let { channelTimeline(it.turns, it.labels, chunk.startSec, chunk.endSec) }
+                val text = withRetries(TAG) {
+                    transcribeOnce(context, Uri.fromFile(chunk.file), relative, part, speakers, timeline)
+                }
                     .getOrElse { return Result.failure(it) }
                 parts += ChunkPlanning.offsetBookmarkMarkers(text, chunk.startSec)
             }
@@ -102,6 +111,8 @@ object GeminiTranscriber {
         audioUri: Uri,
         bookmarks: List<Int>,
         part: PartInfo?,
+        speakers: SpeakerTimeline? = null,
+        timeline: String? = null,
     ): Result<String> =
         cancellableIo { guard ->
             try {
@@ -124,6 +135,8 @@ object GeminiTranscriber {
                     RecordingFormat.mimeTypeOf(audioUri.lastPathSegment),
                     bookmarks,
                     part,
+                    speakers?.labels,
+                    timeline,
                 )
                 val (responseCode, responseBody) = try {
                     postToGemini(apiKey, requestBody, guard)
@@ -158,6 +171,8 @@ object GeminiTranscriber {
         mimeType: String,
         bookmarks: List<Int>,
         partInfo: PartInfo?,
+        labels: List<String>? = null,
+        timeline: String? = null,
     ): String {
         val part = JSONObject().put(
             "inlineData",
@@ -166,12 +181,24 @@ object GeminiTranscriber {
                 .put("data", Base64.encodeToString(audioBytes, Base64.NO_WRAP)),
         )
         val prompt = buildString {
-            append(
-                "Transcribe this audio recording accurately. Identify distinct speakers and " +
-                    "label each line with a consistent speaker tag (**Speaker 1:**, **Speaker 2:**, " +
-                    "etc.) in the order they first speak, formatted as markdown. If you cannot " +
-                    "distinguish speakers, omit the labels rather than guessing.",
-            )
+            if (labels != null && !timeline.isNullOrBlank()) {
+                // Two lapel mics, one per person: the louder channel already says who is talking.
+                append(
+                    "Transcribe this audio recording accurately, formatted as markdown. It was recorded " +
+                        "with two lapel microphones, one worn by each of two people: ${labels[0]} and " +
+                        "${labels[1]}. Measured from the microphone levels, these are the stretches in which " +
+                        "each of them was speaking (minutes:seconds from the start of this audio):\n" +
+                        timeline + "\nLabel each turn **${labels[0]}:** or **${labels[1]}:** following " +
+                        "these times rather than judging by voice.",
+                )
+            } else {
+                append(
+                    "Transcribe this audio recording accurately. Identify distinct speakers and " +
+                        "label each line with a consistent speaker tag (**Speaker 1:**, **Speaker 2:**, " +
+                        "etc.) in the order they first speak, formatted as markdown. If you cannot " +
+                        "distinguish speakers, omit the labels rather than guessing.",
+                )
+            }
             if (bookmarks.isNotEmpty()) {
                 val times = bookmarks.joinToString(", ") { clockText(it) }
                 append(

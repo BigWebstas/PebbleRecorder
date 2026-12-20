@@ -2,6 +2,7 @@ package com.pebblerecorder.app.recording
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaRecorder
@@ -15,6 +16,13 @@ private const val KEY_MIC = "mic"
 private const val KEY_MAX_MINUTES = "max_minutes"
 private const val KEY_SILENCE_MINUTES = "silence_minutes"
 private const val KEY_AUTO_DELETE_DAYS = "auto_delete_days"
+private const val KEY_SPEAKER_CHANNELS = "speaker_channels"
+private const val KEY_CHANNEL_NAME_1 = "channel_name_1"
+private const val KEY_CHANNEL_NAME_2 = "channel_name_2"
+private const val KEY_DROPOUT_WARNINGS = "dropout_warnings"
+
+// Stereo doubles what the encoder has to carry; past this it's wasted on speech.
+private const val MAX_BIT_RATE = 256_000
 
 /** Container + codec a recording is written in. */
 enum class RecordingFormat(
@@ -30,22 +38,22 @@ enum class RecordingFormat(
 
     /** Sets output format, encoder, sample rate and bitrate; call before setOutputFile/prepare. */
     @SuppressLint("InlinedApi") // OGG/OPUS constants are inlined; the OPUS entry is hidden below API 29.
-    fun configure(recorder: MediaRecorder, quality: RecordingQuality) {
+    fun configure(recorder: MediaRecorder, quality: RecordingQuality, channels: Int = 1) {
         when (this) {
             AAC -> {
                 recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 recorder.setAudioSamplingRate(quality.aacSampleRate)
-                recorder.setAudioEncodingBitRate(quality.aacBitRate)
+                recorder.setAudioEncodingBitRate((quality.aacBitRate * channels).coerceAtMost(MAX_BIT_RATE))
             }
             OPUS -> {
                 recorder.setOutputFormat(MediaRecorder.OutputFormat.OGG)
                 recorder.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
                 recorder.setAudioSamplingRate(quality.opusSampleRate)
-                recorder.setAudioEncodingBitRate(quality.opusBitRate)
+                recorder.setAudioEncodingBitRate((quality.opusBitRate * channels).coerceAtMost(MAX_BIT_RATE))
             }
         }
-        recorder.setAudioChannels(1)
+        recorder.setAudioChannels(channels)
     }
 
     companion object {
@@ -78,15 +86,33 @@ enum class RecordingQuality(
 /** A selectable microphone: [key] is stable across reconnects, unlike [AudioDeviceInfo.getId]. */
 data class MicOption(val key: String, val label: String, val device: AudioDeviceInfo)
 
-object RecordingSettings {
-    // Bluetooth headsets are left out: they need SCO routing and the Bluetooth permission.
-    private val SELECTABLE_MIC_TYPES = setOf(
-        AudioDeviceInfo.TYPE_BUILTIN_MIC,
-        AudioDeviceInfo.TYPE_WIRED_HEADSET,
-        AudioDeviceInfo.TYPE_USB_DEVICE,
-        AudioDeviceInfo.TYPE_USB_HEADSET,
-    )
+/** What sort of microphone a device is; everything but [BUILTIN] counts as external. */
+enum class MicKind(val labelRes: Int) {
+    BUILTIN(R.string.mic_builtin),
+    WIRED(R.string.mic_wired),
+    USB(R.string.mic_usb),
+    BLUETOOTH(R.string.mic_bluetooth),
+    ;
 
+    val isExternal: Boolean get() = this != BUILTIN
+
+    companion object {
+        fun of(device: AudioDeviceInfo): MicKind? = when (device.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> BUILTIN
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> WIRED
+            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> USB
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> BLUETOOTH
+            else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                device.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            ) BLUETOOTH else null
+        }
+    }
+}
+
+/** The microphone a recording uses (or, while idle, will use): shown in the app and on the watch. */
+data class ActiveMic(val key: String, val kind: MicKind, val label: String)
+
+object RecordingSettings {
     fun format(context: Context): RecordingFormat =
         RecordingFormat.entries.firstOrNull { it.name == prefs(context).getString(KEY_FORMAT, null) && it.isSupported }
             ?: RecordingFormat.AAC
@@ -134,8 +160,8 @@ object RecordingSettings {
     fun availableMics(context: Context): List<MicOption> =
         context.getSystemService(AudioManager::class.java)
             .getDevices(AudioManager.GET_DEVICES_INPUTS)
-            .filter { it.type in SELECTABLE_MIC_TYPES }
-            .map { MicOption("${it.type}:${it.address}", micLabel(context, it), it) }
+            .filter { MicKind.of(it) != null }
+            .map { MicOption(keyOf(it), micLabel(context, it), it) }
 
     /** The saved mic if it's connected right now, else null (= let Android choose). */
     fun preferredMic(context: Context): AudioDeviceInfo? {
@@ -143,17 +169,90 @@ object RecordingSettings {
         return availableMics(context).firstOrNull { it.key == key }?.device
     }
 
+    /**
+     * The mic a recording started now would use: the saved one if connected, else the one Android
+     * picks by itself - a plugged-in wired or USB mic wins over the built-in one. Bluetooth is never
+     * picked automatically: it only records once we route to it, which needs it chosen in settings.
+     */
+    fun expectedMic(context: Context): ActiveMic? = recordingDevice(context)?.let { activeMic(context, it) }
+
+    /** Describes [device] for the mic indicator; null if it isn't a microphone we know. */
+    fun activeMic(context: Context, device: AudioDeviceInfo): ActiveMic? =
+        MicKind.of(device)?.let { ActiveMic(keyOf(device), it, micLabel(context, device)) }
+
+    /** Stable across reconnects, unlike [AudioDeviceInfo.getId]. */
+    fun keyOf(device: AudioDeviceInfo): String = "${device.type}:${addressOf(device)}"
+
+    /**
+     * Record each channel of a two-channel receiver (e.g. DJI Mic in stereo mode) separately, so
+     * the transcript can say who spoke from which transmitter is louder. See ChannelActivity.
+     */
+    fun speakerChannels(context: Context): Boolean = prefs(context).getBoolean(KEY_SPEAKER_CHANNELS, false)
+
+    fun setSpeakerChannels(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SPEAKER_CHANNELS, enabled).apply()
+    }
+
+    /** What the user typed for the person on channel [channel] (1 = left, 2 = right); blank if nothing. */
+    fun channelName(context: Context, channel: Int): String =
+        prefs(context).getString(if (channel == 1) KEY_CHANNEL_NAME_1 else KEY_CHANNEL_NAME_2, null).orEmpty()
+
+    fun setChannelName(context: Context, channel: Int, name: String) {
+        prefs(context).edit().putString(if (channel == 1) KEY_CHANNEL_NAME_1 else KEY_CHANNEL_NAME_2, name.trim()).apply()
+    }
+
+    /** Speaker labels for the left and right channel, "Speaker 1"/"Speaker 2" where none was set. */
+    fun channelLabels(context: Context): List<String> =
+        (1..2).map { channel -> channelName(context, channel).ifBlank { "Speaker $channel" } }
+
+    /** Buzz the watch and notify when an external mic drops out mid-recording. */
+    fun dropoutWarnings(context: Context): Boolean = prefs(context).getBoolean(KEY_DROPOUT_WARNINGS, true)
+
+    fun setDropoutWarnings(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DROPOUT_WARNINGS, enabled).apply()
+    }
+
+    /**
+     * Channels to record from [mic]: two when speaker channels are on and it's an external mic that
+     * can deliver two (an empty channel list means any count), otherwise one.
+     */
+    fun channelsFor(context: Context, mic: AudioDeviceInfo?): Int {
+        if (!speakerChannels(context) || mic == null || MicKind.of(mic)?.isExternal != true) return 1
+        // A Bluetooth voice link is mono whatever the headset is.
+        if (MicKind.of(mic) == MicKind.BLUETOOTH) return 1
+        val counts = mic.channelCounts
+        return if (counts.isEmpty() || 2 in counts) 2 else 1
+    }
+
+    /** The device a recording started now would capture from: the chosen mic, else Android's own pick. */
+    fun recordingDevice(context: Context): AudioDeviceInfo? {
+        val mics = availableMics(context)
+        val key = micKey(context)
+        return mics.firstOrNull { it.key == key }?.device
+            ?: mics.firstOrNull { MicKind.of(it.device) == MicKind.USB }?.device
+            ?: mics.firstOrNull { MicKind.of(it.device) == MicKind.WIRED }?.device
+            ?: mics.firstOrNull { MicKind.of(it.device) == MicKind.BUILTIN }?.device
+    }
+
+    /** [AudioDeviceInfo.getAddress] only exists from Android 9; before that mics are told apart by type alone. */
+    private fun addressOf(device: AudioDeviceInfo): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) device.address else ""
+
     private fun micLabel(context: Context, device: AudioDeviceInfo): String {
-        val kind = context.getString(
-            when (device.type) {
-                AudioDeviceInfo.TYPE_BUILTIN_MIC -> R.string.mic_builtin
-                AudioDeviceInfo.TYPE_WIRED_HEADSET -> R.string.mic_wired
-                else -> R.string.mic_usb
-            },
-        )
+        val kind = context.getString(MicKind.of(device)?.labelRes ?: R.string.mic_usb)
         val name = device.productName?.toString().orEmpty()
-        val detail = listOf(name, device.address).filter { it.isNotBlank() && it != kind }.joinToString(" ")
+        // A Bluetooth address is a MAC, which means nothing to the user; the product name is enough.
+        val address = if (MicKind.of(device) == MicKind.BLUETOOTH) "" else addressOf(device)
+        val detail = listOf(name, address).filter { it.isNotBlank() && it != kind }.joinToString(" ")
         return if (detail.isEmpty()) kind else "$kind ($detail)"
+    }
+
+    fun registerListener(context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs(context).registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun unregisterListener(context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs(context).unregisterOnSharedPreferenceChangeListener(listener)
     }
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

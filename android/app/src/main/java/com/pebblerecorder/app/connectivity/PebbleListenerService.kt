@@ -10,12 +10,19 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.pebblerecorder.app.R
+import com.pebblerecorder.app.recording.ActiveMic
 import com.pebblerecorder.app.recording.AudioRecorder
+import com.pebblerecorder.app.recording.MicAlert
+import com.pebblerecorder.app.recording.MicKind
+import com.pebblerecorder.app.recording.MicProblem
 import com.pebblerecorder.app.recording.AutoStop
 import com.pebblerecorder.app.recording.AutoStopReason
 import com.pebblerecorder.app.recording.ImportedAudio
@@ -61,6 +68,14 @@ private const val ACTIVE_CHANNEL_ID = "recording_active"
 private const val NOTIFICATION_ID = 1
 private const val AUTO_STOP_NOTIFICATION_ID = 2
 private const val AUTO_DELETE_NOTIFICATION_ID = 3
+private const val MIC_ALERT_NOTIFICATION_ID = 4
+
+// A batch peak at or below this is digital silence: a receiver whose transmitter has dropped out
+// sends zeros, while even a quiet room on a working lapel mic reads well above it.
+private const val DIGITAL_SILENCE_PEAK = 3
+// 25 batches of 400 ms: 10 s of nothing before warning, so a pause in the talk never trips it.
+private const val SILENT_BATCHES_BEFORE_WARNING = 25
+private const val MIC_BACK_NOTIFICATION_TIMEOUT_MS = 10_000L
 private const val ACTION_COMMAND = "com.pebblerecorder.app.action.COMMAND"
 private const val EXTRA_COMMAND = "command"
 private const val ACTION_RETRY_TRANSCRIPTION = "com.pebblerecorder.app.action.RETRY_TRANSCRIPTION"
@@ -175,6 +190,21 @@ class PebbleListenerService : BasePebbleListenerService() {
     @Volatile private var activeWatch: WatchIdentifier? = null
     private var levelJob: Job? = null
 
+    // Set when mics come or go or the chosen mic changes, so the idle mic indicator is worked out
+    // again; while recording it's read from the recorder every batch instead.
+    @Volatile private var micDirty = true
+
+    // The external mic the running recording is meant to use (null: the phone's own), how many
+    // batches in a row it has been digitally silent, and whether we've asked to switch back to it.
+    @Volatile private var wantedMic: ActiveMic? = null
+    private var silentBatches = 0
+    private var rerouted = false
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) { micDirty = true }
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) { micDirty = true }
+    }
+    private val recordingPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> micDirty = true }
+
     private val webhook = WebhookServer(
         token = { WebhookPrefs.token(this) },
         handle = ::handleWebhook,
@@ -192,9 +222,15 @@ class PebbleListenerService : BasePebbleListenerService() {
         quietMode = QuietMode(this)
         quietMode.exit() // a previous process may have died mid-recording with Do Not Disturb on
         transcription = TranscriptionPipeline(this, coroutineScope)
-        transcription.onFinished = { succeeded -> activeWatch?.let { sendNotice(it, succeeded) } }
+        transcription.onFinished = { succeeded ->
+            activeWatch?.let {
+                sendNotice(it, if (succeeded) WatchProtocol.NOTICE_TRANSCRIBED else WatchProtocol.NOTICE_TRANSCRIPTION_FAILED)
+            }
+        }
         createNotificationChannel()
         coroutineScope.launch(Dispatchers.IO) { recoverOrphanedRecordings(this@PebbleListenerService) { transcription.finish(it, null, quality = null) } }
+        getSystemService(AudioManager::class.java).registerAudioDeviceCallback(audioDeviceCallback, null)
+        RecordingSettings.registerListener(this, recordingPrefsListener)
         startLevelStream()
         startRetentionLoop()
         syncWebhookServer()
@@ -270,6 +306,7 @@ class PebbleListenerService : BasePebbleListenerService() {
             if (status == WatchProtocol.STATUS_RECORDING || status == WatchProtocol.STATUS_PAUSED) {
                 message[WatchProtocol.KEY_ELAPSED] = PebbleDictionaryItem.Int32(audio.elapsedSeconds())
             }
+            RecordingStatus.mic.value?.let { message[WatchProtocol.KEY_MIC] = PebbleDictionaryItem.Int32(watchMicValue(it)) }
             val result = sender.sendDataToPebble(
                 WatchProtocol.APP_UUID,
                 message,
@@ -279,19 +316,114 @@ class PebbleListenerService : BasePebbleListenerService() {
         }
     }
 
-    /** Tells the watch (if it's showing our app) that a transcription finished, so it can buzz. */
-    private fun sendNotice(watch: WatchIdentifier, succeeded: Boolean) {
+    /** Flashes a NOTICE_* on the watch (if it's showing our app), e.g. so it buzzes when a transcription finishes. */
+    private fun sendNotice(watch: WatchIdentifier, notice: Int) {
         coroutineScope.launch {
             sender.sendDataToPebble(
                 WatchProtocol.APP_UUID,
-                mapOf(
-                    WatchProtocol.KEY_NOTICE to PebbleDictionaryItem.Int32(
-                        if (succeeded) WatchProtocol.NOTICE_TRANSCRIBED else WatchProtocol.NOTICE_TRANSCRIPTION_FAILED,
-                    ),
-                ),
+                mapOf(WatchProtocol.KEY_NOTICE to PebbleDictionaryItem.Int32(notice)),
                 watches = listOf(watch),
             )
         }
+    }
+
+    // ---- Mic indicator -----------------------------------------------------------------------
+
+    /**
+     * Works out which mic is in use - while recording the one Android actually routed to, which
+     * can differ from the one chosen (e.g. a Bluetooth link that didn't come up); while idle the
+     * one a recording would use - and publishes it to the app and, on change, the watch.
+     */
+    private suspend fun updateActiveMic(watch: WatchIdentifier?) {
+        val mic = when {
+            audio.isActive -> audio.routedDevice()?.let { RecordingSettings.activeMic(this, it) }
+                ?: RecordingStatus.mic.value
+            micDirty -> RecordingSettings.expectedMic(this)
+            else -> return
+        }
+        micDirty = audio.isActive // back to the idle guess as soon as the recording ends
+        if (mic == RecordingStatus.mic.value) return
+        RecordingStatus.updateMic(mic)
+        Log.d(TAG, "Mic in use: $mic")
+        if (watch == null || mic == null) return
+        sender.sendDataToPebble(
+            WatchProtocol.APP_UUID,
+            mapOf(WatchProtocol.KEY_MIC to PebbleDictionaryItem.Int32(watchMicValue(mic))),
+            watches = listOf(watch),
+        )
+    }
+
+    /**
+     * Watches the recording's external mic for dropouts: unplugged or lost (Android then records
+     * from the phone's mic instead), or still connected but sending pure silence - what a wireless
+     * receiver does when a transmitter is out of range or flat. Warns on the watch and with a
+     * notification when it goes, and again when it comes back. Runs once per level batch.
+     */
+    private fun checkMicDropout(peak: Int, recording: Boolean, watch: WatchIdentifier?) {
+        val routed = RecordingStatus.mic.value
+        // Left on Automatic, Android may have picked a plugged-in mic by itself: watch that one.
+        if (wantedMic == null && routed?.kind?.isExternal == true) wantedMic = routed
+        val wanted = wantedMic ?: return
+        val device = RecordingSettings.availableMics(this).firstOrNull { it.key == wanted.key }?.device
+        val disconnected = device == null || (routed != null && routed.key != wanted.key)
+        if (device == null) {
+            rerouted = false
+        } else if (disconnected && !rerouted && wanted.kind != MicKind.BLUETOOTH) {
+            // Plugged back in: ask for it again (a Bluetooth link would have to be set up afresh).
+            audio.reroute(device)
+            rerouted = true
+        }
+        silentBatches = if (!recording || disconnected || peak > DIGITAL_SILENCE_PEAK) 0 else silentBatches + 1
+
+        val problem = when {
+            disconnected -> MicProblem.DISCONNECTED
+            silentBatches >= SILENT_BATCHES_BEFORE_WARNING -> MicProblem.SILENT
+            else -> null
+        }
+        val previous = RecordingStatus.micAlert.value?.problem
+        if (problem == previous) return
+        RecordingStatus.updateMicAlert(problem?.let { MicAlert(it, wanted.label) })
+        Log.w(TAG, "External mic ${wanted.label}: ${problem ?: "back"}")
+        if (!RecordingSettings.dropoutWarnings(this)) return
+        val notice = when (problem) {
+            MicProblem.DISCONNECTED -> WatchProtocol.NOTICE_MIC_LOST
+            MicProblem.SILENT -> WatchProtocol.NOTICE_MIC_SILENT
+            null -> WatchProtocol.NOTICE_MIC_BACK
+        }
+        watch?.let { sendNotice(it, notice) }
+        notifyMicAlert(problem, wanted.label)
+    }
+
+    private fun notifyMicAlert(problem: MicProblem?, label: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        val (title, text) = when (problem) {
+            MicProblem.DISCONNECTED -> R.string.mic_lost_title to R.string.mic_lost_text
+            MicProblem.SILENT -> R.string.mic_silent_title to R.string.mic_silent_text
+            null -> R.string.mic_back_title to R.string.mic_back_text
+        }
+        // A dropout is worth a sound (the louder recording channel); the all-clear isn't, and goes by itself.
+        val notification = NotificationCompat.Builder(this, ACTIVE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentTitle(getString(title))
+            .setContentText(getString(text, label))
+            .setAutoCancel(true)
+            .setSilent(problem == null)
+            .apply { if (problem == null) setTimeoutAfter(MIC_BACK_NOTIFICATION_TIMEOUT_MS) }
+            .setContentIntent(
+                PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE),
+            )
+            .build()
+        getSystemService(NotificationManager::class.java).notify(MIC_ALERT_NOTIFICATION_ID, notification)
+    }
+
+    private fun watchMicValue(mic: ActiveMic): Int = when (mic.kind) {
+        MicKind.BUILTIN -> WatchProtocol.MIC_BUILTIN
+        MicKind.WIRED -> WatchProtocol.MIC_WIRED
+        MicKind.USB -> WatchProtocol.MIC_USB
+        MicKind.BLUETOOTH -> WatchProtocol.MIC_BLUETOOTH
     }
 
     // ---- Recording control -------------------------------------------------------------------
@@ -325,6 +457,12 @@ class PebbleListenerService : BasePebbleListenerService() {
             quietMode.enter()
             location.begin()
             audio.start(target, format)
+            wantedMic = RecordingSettings.preferredMic(this)
+                ?.let { RecordingSettings.activeMic(this, it) }
+                ?.takeIf { it.kind.isExternal }
+            silentBatches = 0
+            rerouted = false
+            RecordingStatus.updateMicAlert(null)
             bookmarks.clear()
             autoStop = AutoStop(
                 RecordingSettings.maxMinutes(this) * 60,
@@ -395,6 +533,8 @@ class PebbleListenerService : BasePebbleListenerService() {
 
     private fun releaseRecording() {
         audio.release()
+        wantedMic = null
+        RecordingStatus.updateMicAlert(null)
         location.cancel()
         quietMode.exit()
         promoteToArmed()
@@ -481,7 +621,9 @@ class PebbleListenerService : BasePebbleListenerService() {
                 if (audio.isActive) {
                     RecordingStatus.updateProgress(audio.elapsedSeconds(), audio.sizeBytes())
                 }
+                updateActiveMic(watch)
                 val peak = batch.max()
+                if (audio.isActive) checkMicDropout(peak, recording, watch)
                 if (recording) checkAutoStop(peak)
                 else if (audio.isActive) autoStop.reset() // paused
                 if (watch == null || !batchHeard) continue
@@ -736,6 +878,8 @@ class PebbleListenerService : BasePebbleListenerService() {
 
     override fun onDestroy() {
         WebhookPrefs.unregisterListener(this, webhookPrefsListener)
+        RecordingSettings.unregisterListener(this, recordingPrefsListener)
+        getSystemService(AudioManager::class.java).unregisterAudioDeviceCallback(audioDeviceCallback)
         webhook.stop()
         levelJob?.cancel()
         stopMonitor(demote = false)

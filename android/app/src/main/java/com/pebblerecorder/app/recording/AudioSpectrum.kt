@@ -1,6 +1,7 @@
 package com.pebblerecorder.app.recording
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -40,10 +41,10 @@ private val WINDOW = FloatArray(FRAME) { (0.5 - 0.5 * cos(2 * PI * it / (FRAME -
  * collected, separate from the MediaRecorder that writes the actual recording - Android 10+ lets
  * one app capture the mic twice, which is why MainActivity only collects this on API 29+. Emits
  * one column (low to high frequency, each 0..1) per [HOP] samples and releases the mic when the
- * collector is cancelled. Needs RECORD_AUDIO.
+ * collector is cancelled. Listens to the mic chosen in settings, like the recording. Needs RECORD_AUDIO.
  */
 @SuppressLint("MissingPermission")
-fun micSpectrum(): Flow<SpectrumFrame> = flow {
+fun micSpectrum(context: Context): Flow<SpectrumFrame> = flow {
     val minBuffer = AudioRecord.getMinBufferSize(
         SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
     )
@@ -53,6 +54,7 @@ fun micSpectrum(): Flow<SpectrumFrame> = flow {
     )
     try {
         if (record.state != AudioRecord.STATE_INITIALIZED) return@flow
+        RecordingSettings.preferredMic(context)?.let { record.preferredDevice = it }
         record.startRecording()
         val samples = FloatArray(FRAME)
         val hop = ShortArray(HOP)

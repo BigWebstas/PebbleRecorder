@@ -30,7 +30,18 @@ typedef enum {
 typedef enum {
   NOTICE_TRANSCRIBED = 1,
   NOTICE_TRANSCRIPTION_FAILED = 2,
+  NOTICE_MIC_LOST = 3,    // the external mic dropped out; the phone's own mic took over
+  NOTICE_MIC_SILENT = 4,  // the external mic is connected but silent (e.g. transmitter out of range)
+  NOTICE_MIC_BACK = 5,
 } Notice;
+
+// Values received phone -> watch via MESSAGE_KEY_MIC: which mic the phone records from.
+typedef enum {
+  MIC_BUILTIN = 0,
+  MIC_WIRED = 1,
+  MIC_USB = 2,
+  MIC_BLUETOOTH = 3,
+} Mic;
 
 // How long a notice banner ("Transcribed") stays up.
 #define NOTICE_BANNER_MS 2500
@@ -80,6 +91,7 @@ static Layer *s_level_layer;
 static Layer *s_history_layer;
 static TextLayer *s_clock_layer;
 static TextLayer *s_version_layer;
+static TextLayer *s_mic_layer; // "BT" / "USB" / "Wired" beside the icon while an external mic is in use
 static char s_clock_buffer[8];
 static int s_level; // mic level 0..100 streamed from the phone whenever the app is open
 static int s_peak;  // peak-hold marker on the level bar, 0..100
@@ -351,6 +363,7 @@ static void prv_set_state(AppState state) {
   layer_mark_dirty(s_icon_layer);
   text_layer_set_text_color(s_clock_layer, foreground);
   text_layer_set_text_color(s_version_layer, foreground);
+  text_layer_set_text_color(s_mic_layer, foreground);
 
   // The phone streams the mic level whenever the app is open and connected, recording or not.
   bool show_levels = state != APP_STATE_NO_PHONE && state != APP_STATE_ERROR;
@@ -437,12 +450,29 @@ static void prv_show_notice(Notice notice) {
   if (s_banner_hide_timer) {
     app_timer_cancel(s_banner_hide_timer);
   }
-  if (notice == NOTICE_TRANSCRIBED) {
-    prv_show_banner_with_color("Transcribed", PBL_IF_COLOR_ELSE(GColorGreen, GColorBlack));
-    vibes_double_pulse();
-  } else {
-    prv_show_error_banner("Transcription failed");
-    vibes_long_pulse();
+  switch (notice) {
+    case NOTICE_TRANSCRIBED:
+      prv_show_banner_with_color("Transcribed", PBL_IF_COLOR_ELSE(GColorGreen, GColorBlack));
+      vibes_double_pulse();
+      break;
+    case NOTICE_MIC_LOST:
+      prv_show_error_banner("Mic disconnected");
+      vibes_long_pulse();
+      break;
+    case NOTICE_MIC_SILENT:
+      prv_show_error_banner("No sound from mic");
+      vibes_long_pulse();
+      break;
+    case NOTICE_MIC_BACK:
+      prv_show_banner_with_color("Mic back", PBL_IF_COLOR_ELSE(GColorGreen, GColorBlack));
+      vibes_short_pulse();
+      break;
+    case NOTICE_TRANSCRIPTION_FAILED:
+      prv_show_error_banner("Transcription failed");
+      vibes_long_pulse();
+      break;
+    default:
+      return; // from a newer phone app: nothing to show
   }
   s_banner_hide_timer = app_timer_register(NOTICE_BANNER_MS, prv_banner_hide_timeout, NULL);
 }
@@ -624,6 +654,26 @@ static void prv_set_touch_enabled(bool enabled) {
   }
 }
 
+// Labels the external mic the phone is using; blank for the phone's own (and on phone apps that
+// don't send MESSAGE_KEY_MIC).
+static void prv_set_mic(Mic mic) {
+  const char *label = "";
+  switch (mic) {
+    case MIC_WIRED:
+      label = "Wired";
+      break;
+    case MIC_USB:
+      label = "USB";
+      break;
+    case MIC_BLUETOOTH:
+      label = "BT";
+      break;
+    default:
+      break;
+  }
+  text_layer_set_text(s_mic_layer, label);
+}
+
 static void prv_inbox_received_handler(DictionaryIterator *iterator, void *context) {
   Tuple *levels_tuple = dict_find(iterator, MESSAGE_KEY_LEVELS);
   if (levels_tuple) {
@@ -643,6 +693,11 @@ static void prv_inbox_received_handler(DictionaryIterator *iterator, void *conte
   if (notice_tuple) {
     prv_show_notice((Notice)notice_tuple->value->int32);
     return;
+  }
+
+  Tuple *mic_tuple = dict_find(iterator, MESSAGE_KEY_MIC);
+  if (mic_tuple) {
+    prv_set_mic((Mic)mic_tuple->value->int32);
   }
 
   Tuple *touch_tuple = dict_find(iterator, MESSAGE_KEY_TOUCH_ENABLED);
@@ -765,6 +820,13 @@ static void prv_window_load(Window *window) {
   text_layer_set_text(s_version_layer, "v" APP_VERSION);
   layer_add_child(window_layer, text_layer_get_layer(s_version_layer));
 
+  // Right of the state icon (28 px wide, centred in s_icon_layer), clear of a round screen's edge.
+  s_mic_layer = text_layer_create(GRect(bounds.size.w / 2 + 20, 14 + top_offset, bounds.size.w / 2 - 22, 22));
+  text_layer_set_text_alignment(s_mic_layer, GTextAlignmentLeft);
+  text_layer_set_font(s_mic_layer, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
+  text_layer_set_background_color(s_mic_layer, GColorClear);
+  layer_add_child(window_layer, text_layer_get_layer(s_mic_layer));
+
   s_status_layer = text_layer_create(GRect(0, 44 + top_offset, bounds.size.w, 28));
   text_layer_set_text_alignment(s_status_layer, GTextAlignmentCenter);
   text_layer_set_font(s_status_layer, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD));
@@ -854,6 +916,7 @@ static void prv_window_unload(Window *window) {
   layer_destroy(s_history_layer);
   text_layer_destroy(s_clock_layer);
   text_layer_destroy(s_version_layer);
+  text_layer_destroy(s_mic_layer);
 }
 
 static void prv_init(void) {

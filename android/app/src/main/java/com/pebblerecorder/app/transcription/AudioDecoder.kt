@@ -42,7 +42,12 @@ internal object AudioDecoder {
      * to the sink [sinkFor] makes (given the duration in microseconds, 0 if unknown) as they come,
      * so a long recording never has to be in memory all at once.
      */
-    fun decodeStream(setSource: (MediaExtractor) -> Unit, name: String, sinkFor: (Long) -> SampleSink) {
+    fun decodeStream(
+        setSource: (MediaExtractor) -> Unit,
+        name: String,
+        meter: ChannelMeter? = null,
+        sinkFor: (Long) -> SampleSink,
+    ) {
         val extractor = MediaExtractor()
         try {
             setSource(extractor)
@@ -56,7 +61,7 @@ internal object AudioDecoder {
                 codec.configure(format, null, null, 0)
                 codec.start()
                 val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else 0L
-                run(extractor, codec, sinkFor(durationUs))
+                run(extractor, codec, sinkFor(durationUs), meter)
             } finally {
                 codec.release()
             }
@@ -65,7 +70,30 @@ internal object AudioDecoder {
         }
     }
 
-    private fun run(extractor: MediaExtractor, codec: MediaCodec, out: SampleSink) {
+    /** Channels in the first audio track of [file], without decoding it; 0 if it has none. */
+    fun channelCount(file: File): Int {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.path)
+            (0 until extractor.trackCount).map { extractor.getTrackFormat(it) }
+                .firstOrNull { it.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
+                ?.takeIf { it.containsKey(MediaFormat.KEY_CHANNEL_COUNT) }
+                ?.getInteger(MediaFormat.KEY_CHANNEL_COUNT) ?: 0
+        } catch (e: IOException) {
+            0
+        } finally {
+            extractor.release()
+        }
+    }
+
+    /** Decodes [file] only to measure how loud each of its two channels is over time. */
+    fun meterChannels(file: File): ChannelMeter {
+        val meter = ChannelMeter()
+        decodeStream({ it.setDataSource(file.path) }, file.name, meter) { SampleSink { } }
+        return meter
+    }
+
+    private fun run(extractor: MediaExtractor, codec: MediaCodec, out: SampleSink, meter: ChannelMeter?) {
         var resampler: Resampler? = null
         var channels = 1
         val info = MediaCodec.BufferInfo()
@@ -90,15 +118,22 @@ internal object AudioDecoder {
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val outFormat = codec.outputFormat
                     channels = outFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                    resampler = Resampler(outFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+                    val rate = outFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    resampler = Resampler(rate)
+                    meter?.sampleRate = rate
                 }
                 index >= 0 -> {
                     val shorts = codec.getOutputBuffer(index)!!.order(ByteOrder.nativeOrder()).asShortBuffer()
                     val frames = shorts.remaining() / channels
                     val resample = resampler ?: Resampler(TARGET_RATE).also { resampler = it }
+                    val metering = meter != null && channels == 2
                     for (i in 0 until frames) {
                         var sum = 0f
-                        for (c in 0 until channels) sum += shorts.get()
+                        for (c in 0 until channels) {
+                            val sample = shorts.get()
+                            if (metering) meter!!.add(c, sample)
+                            sum += sample
+                        }
                         resample.add(sum / channels, out)
                     }
                     codec.releaseOutputBuffer(index, false)

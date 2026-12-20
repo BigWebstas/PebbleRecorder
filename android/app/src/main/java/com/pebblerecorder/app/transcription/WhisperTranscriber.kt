@@ -30,7 +30,16 @@ object WhisperTranscriber {
     /** Stops the run in progress, if any; the cancelled job then ends at its next check. */
     fun cancel() = WhisperLib.setCancelled(true)
 
-    suspend fun transcribe(context: Context, audio: File): Result<String> =
+    /**
+     * With [channels] (a two-mic recording - see [ChannelActivity]) each sentence is labelled with
+     * whoever's mic was louder, named by [labels]; whisper's own speaker guessing is then skipped.
+     */
+    internal suspend fun transcribe(
+        context: Context,
+        audio: File,
+        channels: ChannelActivity? = null,
+        labels: List<String> = emptyList(),
+    ): Result<String> =
         withContext(Dispatchers.Default) {
             runCatching {
                 val selected = TranscriptionPrefs.whisperModel(context)
@@ -45,17 +54,30 @@ object WhisperTranscriber {
                     try {
                         val pcm = AudioDecoder.decode(audio)
                         ensureActive()
-                        val length = SilenceTrimmer.trim(pcm.data, pcm.size)
+                        val cuts = SilenceTrimmer.TrimCuts()
+                        val length = SilenceTrimmer.trim(pcm.data, pcm.size, cuts)
                         val model = modelFor(context, selected, length)
                         val modelFile = WhisperModels.file(context, model)
                         val handle = WhisperLib.init(modelFile.path)
                         check(handle != 0L) { "Could not load the ${model.label} Whisper model" }
                         try {
                             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                            val byChannel = channels != null
+                            val diarize = model.diarizes && !byChannel
                             val text = WhisperLib.transcribe(
-                                handle, pcm.data, length, threads, model.diarizes, TranscriptionStatus::progress,
+                                handle, pcm.data, length, threads, diarize, byChannel, TranscriptionStatus::progress,
                             ) ?: error("Whisper failed to transcribe the recording")
-                            if (model.diarizes) labelSpeakers(text) else text.trim()
+                            when {
+                                channels != null -> {
+                                    // Whisper's times are in the trimmed audio; the channel levels are in the original.
+                                    val segments = parseTimedSegments(text).map {
+                                        TimedSegment(cuts.toOriginalMs(it.startMs), cuts.toOriginalMs(it.endMs), it.text)
+                                    }
+                                    labelByChannel(segments, channels, labels)
+                                }
+                                diarize -> labelSpeakers(text)
+                                else -> text.trim()
+                            }
                         } finally {
                             WhisperLib.free(handle)
                         }
