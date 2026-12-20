@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DJI wordmark (Wikimedia Commons "DJI Innovations logo.svg", public domain as a simple
+     wordmark; DJI is a trademark of SZ DJI Technology Co.). Shown, tinted like the other mic
+     icons, only when the recording mic is a DJI receiver. Groups mirror the SVG's transforms. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="28dp"
+    android:height="16dp"
+    android:viewportWidth="164.781"
+    android:viewportHeight="95.198662">
+    <group android:translateX="-57.626" android:translateY="-906.13">
+        <group android:translateX="-45.604" android:translateY="584.42"
+            android:scaleX="0.54927" android:scaleY="0.54927">
+            <group android:translateX="407.57" android:translateY="711.56"
+                android:scaleX="7.1169" android:scaleY="-7.1169">
+                <path android:fillColor="?attr/colorControlNormal"
+                    android:pathData="m0,0 3.11,12.918h-6.676l-2.845,-11.586c-0.413,-2.258 -2.84,-3.315 -4.563,-3.342h-4.731l-1.605,-4.657h9.941c2.452,0 6.074,1.255 7.369,6.667" />
+            </group>
+            <group android:translateX="307.84" android:translateY="679.14"
+                android:scaleX="7.1169" android:scaleY="-7.1169">
+                <path android:fillColor="?attr/colorControlNormal"
+                    android:pathData="m0,0 3.138,13.131h6.87l-3.571,-14.936c-0.687,-2.884 -2.831,-3.577 -4.811,-3.577h-15.837c-1.745,0 -3.207,0.742 -2.415,4.072l1.426,5.958c0.723,3.021 2.97,3.712 4.595,3.712h11.053l-0.89,-3.723h-5.643c-0.83,0 -1.285,-0.18 -1.517,-1.149l-0.91,-3.803c-0.326,-1.365 0.151,-1.46 1.152,-1.46h5.17c0.947,0 1.779,0.06 2.19,1.775" />
+            </group>
+            <group android:translateX="440.44" android:translateY="619.63"
+                android:scaleX="7.1169" android:scaleY="-7.1169">
+                <path android:fillColor="?attr/colorControlNormal"
+                    android:pathData="m0,0 -3.234,-13.745h6.675l3.233,13.745h-6.674z" />
+            </group>
+        </group>
+    </group>
+</vector>

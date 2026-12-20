@@ -185,8 +185,10 @@
     <string name="mic_wired">Wired headset</string>
     <string name="mic_usb">USB</string>
     <string name="mic_bluetooth">Bluetooth</string>
-    <!-- Shown under the recording status while an external microphone is (or will be) used, e.g. "External mic: USB (Blue Yeti)". -->
-    <string name="mic_external_indicator">External mic: %1$s</string>
+    <!-- A DJI wireless receiver (e.g. DJI Mic Mini), which names itself only "Wireless Mic Rx". -->
+    <string name="mic_dji" translatable="false">DJI Mic</string>
+    <!-- Beside the DJI logo on the status line, so together they read "DJI Mic". -->
+    <string name="mic_dji_indicator">Mic</string>
     <!-- Same line for the phone's own mics; while recording it names which ones Android is using, e.g. "Phone mics · bottom + top". -->
     <string name="mic_builtin_indicator">Phone mic</string>
     <string name="mic_builtin_position_indicator">Phone mic · %1$s</string>

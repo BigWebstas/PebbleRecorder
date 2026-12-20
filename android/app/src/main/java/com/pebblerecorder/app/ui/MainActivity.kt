@@ -55,6 +55,7 @@ import com.pebblerecorder.app.recording.RecordingRetention
 import com.pebblerecorder.app.recording.RecordingSettings
 import com.pebblerecorder.app.recording.QuietMode
 import com.pebblerecorder.app.recording.RecordingState
+import com.pebblerecorder.app.recording.ActiveMic
 import com.pebblerecorder.app.recording.MicKind
 import com.pebblerecorder.app.recording.MicPosition
 import com.pebblerecorder.app.recording.MicProblem
@@ -266,8 +267,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Which mic is recording, or would record: an icon for its kind plus "External mic: USB
-        // (Blue Yeti)" or, for the phone's own, "Phone mic · bottom". Updates live as Android
+        // Which mic is recording, or would record: an icon for its kind (the DJI logo for a DJI
+        // receiver) plus its name, e.g. "Blue Yeti", or for the phone's own "Phone mic · bottom". Updates live as Android
         // switches mics.
         val micIndicator = findViewById<TextView>(R.id.mic_indicator)
         val micSeparator = findViewById<View>(R.id.mic_separator)
@@ -286,13 +287,14 @@ class MainActivity : AppCompatActivity() {
                     alert?.problem == MicProblem.DISCONNECTED -> getString(R.string.mic_lost_indicator, alert.label)
                     alert?.problem == MicProblem.SILENT -> getString(R.string.mic_silent_indicator, alert.label)
                     mic == null -> null
-                    mic.kind.isExternal -> getString(R.string.mic_external_indicator, mic.label)
+                    mic.dji -> getString(R.string.mic_dji_indicator) // the logo says "DJI"
+                    mic.kind.isExternal -> mic.label
                     else -> builtInMicText(mic.positions)
                 }
                 micIndicator.visibility = if (text == null) View.GONE else View.VISIBLE
                 micSeparator.visibility = micIndicator.visibility
                 micIndicator.text = text
-                micIndicator.setCompoundDrawablesRelativeWithIntrinsicBounds(micIcon(mic?.kind), 0, 0, 0)
+                micIndicator.setCompoundDrawablesRelativeWithIntrinsicBounds(micIcon(mic), 0, 0, 0)
                 val color = if (alert != null) alertColor else normalColor
                 micIndicator.setTextColor(color)
                 TextViewCompat.setCompoundDrawableTintList(micIndicator, ColorStateList.valueOf(color))
@@ -608,7 +610,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun micIcon(kind: MicKind?): Int = when (kind) {
+    private fun micIcon(mic: ActiveMic?): Int = if (mic?.dji == true) R.drawable.ic_mic_dji else when (mic?.kind) {
         MicKind.WIRED -> R.drawable.ic_mic_wired
         MicKind.USB -> R.drawable.ic_mic_usb
         MicKind.BLUETOOTH -> R.drawable.ic_mic_bluetooth

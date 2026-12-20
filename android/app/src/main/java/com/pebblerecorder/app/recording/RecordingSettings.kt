@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.media.AudioDeviceInfo
+import android.hardware.usb.UsbManager
 import android.media.AudioManager
 import android.media.MediaRecorder
 import android.media.MicrophoneInfo
@@ -120,6 +121,7 @@ enum class MicPosition(val labelRes: Int) {
 
 /**
  * The microphone a recording uses (or, while idle, will use): shown in the app and on the watch.
+ * [label] is short ("Blue Yeti", "DJI Mic"): the icon already says what kind of mic it is.
  * [positions] says which of the phone's own mics Android is recording from; it's only known while
  * recording, and stays empty for external mics or when the phone doesn't report positions.
  */
@@ -128,6 +130,8 @@ data class ActiveMic(
     val kind: MicKind,
     val label: String,
     val positions: List<MicPosition> = emptyList(),
+    /** A DJI receiver (e.g. DJI Mic Mini): the app shows the DJI logo for it. */
+    val dji: Boolean = false,
 )
 
 object RecordingSettings {
@@ -196,7 +200,11 @@ object RecordingSettings {
 
     /** Describes [device] for the mic indicator; null if it isn't a microphone we know. */
     fun activeMic(context: Context, device: AudioDeviceInfo): ActiveMic? =
-        MicKind.of(device)?.let { ActiveMic(keyOf(device), it, micLabel(context, device)) }
+        MicKind.of(device)?.let { kind ->
+            val dji = isDji(context, device)
+            val name = if (dji) context.getString(R.string.mic_dji) else productName(device)
+            ActiveMic(keyOf(device), kind, name ?: context.getString(kind.labelRes), dji = dji)
+        }
 
     /** Stable across reconnects, unlike [AudioDeviceInfo.getId]. */
     fun keyOf(device: AudioDeviceInfo): String = "${device.type}:${addressOf(device)}"
@@ -286,12 +294,32 @@ object RecordingSettings {
 
     private fun micLabel(context: Context, device: AudioDeviceInfo): String {
         val kind = context.getString(MicKind.of(device)?.labelRes ?: R.string.mic_usb)
-        val name = device.productName?.toString().orEmpty()
-        // A Bluetooth address is a MAC, which means nothing to the user; the product name is enough.
-        val address = if (MicKind.of(device) == MicKind.BLUETOOTH) "" else addressOf(device)
-        val detail = listOf(name, address).filter { it.isNotBlank() && it != kind }.joinToString(" ")
-        return if (detail.isEmpty()) kind else "$kind ($detail)"
+        val name = if (isDji(context, device)) context.getString(R.string.mic_dji) else productName(device)
+        // The address (a Bluetooth MAC, or "card=1;device=0" for USB) means nothing to the user.
+        return if (name == null || name == kind) kind else "$kind ($name)"
     }
+
+    /**
+     * The device's own name, without the "USB-Audio - " that Android's USB audio driver puts in
+     * front of every USB mic's; null if it has none.
+     */
+    private fun productName(device: AudioDeviceInfo): String? =
+        device.productName?.toString()?.trim()?.removePrefix(USB_AUDIO_PREFIX)?.trim()?.ifBlank { null }
+
+    /**
+     * Whether [device] is a DJI receiver. Over USB it calls itself "Wireless Mic Rx", so it's known by
+     * DJI's USB vendor id instead (a phone has one USB port, so a DJI device there is the mic);
+     * over Bluetooth its name says DJI.
+     */
+    private fun isDji(context: Context, device: AudioDeviceInfo): Boolean {
+        if (device.productName?.contains("DJI", ignoreCase = true) == true) return true
+        if (MicKind.of(device) != MicKind.USB) return false
+        val usb = context.getSystemService(UsbManager::class.java) ?: return false
+        return runCatching { usb.deviceList.values.any { it.vendorId == DJI_USB_VENDOR_ID } }.getOrDefault(false)
+    }
+
+    private const val USB_AUDIO_PREFIX = "USB-Audio - "
+    private const val DJI_USB_VENDOR_ID = 0x2CA3
 
     fun registerListener(context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener) {
         prefs(context).registerOnSharedPreferenceChangeListener(listener)
