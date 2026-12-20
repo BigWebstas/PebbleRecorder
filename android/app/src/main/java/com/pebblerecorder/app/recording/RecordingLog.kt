@@ -35,6 +35,12 @@ data class RecordingEntry(
     val tooLarge: Boolean = false,
     /** Summaries are on but the provider failed, so the transcript has none. Null when fine. */
     val summaryError: String? = null,
+    /** Short lowercase labels, from the person or from the summarizer. See [normalizeTags]. */
+    val tags: List<String> = emptyList(),
+    /** The [RecordingQuality] name it was recorded at; null for imports and older entries. */
+    val quality: String? = null,
+    /** Town or area it was recorded in, when location is on; null otherwise. */
+    val place: String? = null,
 )
 
 /**
@@ -59,6 +65,14 @@ object RecordingLog {
     fun update(context: Context, name: String, change: (RecordingEntry) -> RecordingEntry) {
         load(context)
         _entries.value = _entries.value.map { if (it.name == name) change(it) else it }
+        save(context)
+    }
+
+    /** Takes [tag] off every recording that has it. */
+    @Synchronized
+    fun removeTag(context: Context, tag: String) {
+        load(context)
+        _entries.value = _entries.value.map { if (tag in it.tags) it.copy(tags = it.tags - tag) else it }
         save(context)
     }
 
@@ -104,6 +118,9 @@ object RecordingLog {
         .put("error", e.error)
         .put("tooLarge", e.tooLarge)
         .put("summaryError", e.summaryError)
+        .put("tags", JSONArray(e.tags))
+        .put("quality", e.quality)
+        .put("place", e.place)
 
     internal fun fromJson(o: JSONObject) = RecordingEntry(
         name = o.getString("name"),
@@ -118,5 +135,8 @@ object RecordingLog {
         error = o.optString("error").takeIf { it.isNotEmpty() && it != "null" },
         tooLarge = o.optBoolean("tooLarge", false),
         summaryError = o.optString("summaryError").takeIf { it.isNotEmpty() && it != "null" },
+        tags = o.optJSONArray("tags")?.let { a -> (0 until a.length()).map(a::getString) }.orEmpty(),
+        quality = o.optString("quality").takeIf { it.isNotEmpty() && it != "null" },
+        place = o.optString("place").takeIf { it.isNotEmpty() && it != "null" },
     )
 }

@@ -1,6 +1,8 @@
 package com.pebblerecorder.app.ui
 
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Environment
@@ -11,6 +13,7 @@ import android.text.format.DateUtils
 import android.text.format.Formatter
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.ImageButton
@@ -22,6 +25,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
@@ -30,6 +34,12 @@ import com.pebblerecorder.app.connectivity.PebbleListenerService
 import com.pebblerecorder.app.recording.RecordingBackup
 import com.pebblerecorder.app.recording.RecordingEntry
 import com.pebblerecorder.app.recording.RecordingLog
+import com.pebblerecorder.app.recording.RecordingQuality
+import com.pebblerecorder.app.recording.RecordingSort
+import com.pebblerecorder.app.recording.RecordingView
+import com.pebblerecorder.app.recording.allPlaces
+import com.pebblerecorder.app.recording.allTags
+import com.pebblerecorder.app.recording.normalizeTags
 import com.pebblerecorder.app.recording.TranscriptState
 import com.pebblerecorder.app.recording.createRecordingTarget
 import com.pebblerecorder.app.recording.transcriptNameFor
@@ -48,6 +58,10 @@ import kotlinx.coroutines.withContext
 private const val SHOWN = 10
 private const val MENU_RENAME = 100
 private const val MENU_DELETE = 101
+private const val MENU_TAGS = 102
+private const val MENU_CANCEL = 103
+// Menu order values must fit in 16 bits; this is above every other item so Delete is always last.
+private const val MENU_DELETE_ORDER = 1000
 
 /**
  * The "Recent recordings" list on the main screen: when, how long, a transcript preview and its
@@ -57,14 +71,19 @@ private const val MENU_DELETE = 101
 class RecordingsList(
     private val activity: AppCompatActivity,
     private val container: LinearLayout,
-    private val empty: View,
+    private val empty: TextView,
     private val searchLayout: View,
     searchInput: EditText,
+    private val filters: View,
+    private val sortChip: Chip,
+    private val tagChip: Chip,
+    private val qualityChip: Chip,
+    private val placeChip: Chip,
     private val storageBar: LinearProgressIndicator,
     private val storageText: TextView,
 ) {
     private var entries: List<RecordingEntry> = emptyList()
-    private var query = ""
+    private var filter = RecordingView()
     private var player: MediaPlayer? = null
     private var playing: String? = null
 
@@ -74,11 +93,66 @@ class RecordingsList(
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                 override fun afterTextChanged(s: Editable?) {
-                    query = s?.toString().orEmpty().trim()
+                    filter = filter.copy(query = s?.toString().orEmpty().trim())
                     render()
                 }
             },
         )
+        sortChip.setOnClickListener { pickSort() }
+        tagChip.setOnClickListener {
+            pick(R.string.filter_tag, entries.allTags(), filter.tag, { it }) { filter = filter.copy(tag = it) }
+        }
+        qualityChip.setOnClickListener {
+            val used = RecordingQuality.entries.map { it.name }.filter { q -> entries.any { it.quality == q } }
+            pick(R.string.filter_quality, used, filter.quality, ::qualityLabel) { filter = filter.copy(quality = it) }
+        }
+        placeChip.setOnClickListener {
+            pick(R.string.filter_location, entries.allPlaces(), filter.place, { it }) { filter = filter.copy(place = it) }
+        }
+    }
+
+    private fun qualityLabel(name: String) = name.lowercase().replaceFirstChar { it.uppercase() }
+
+    private fun pickSort() {
+        val sorts = RecordingSort.entries
+        MaterialAlertDialogBuilder(activity)
+            .setTitle(R.string.sort_title)
+            .setSingleChoiceItems(sorts.map { sortLabel(it) }.toTypedArray(), sorts.indexOf(filter.sort)) { dialog, which ->
+                filter = filter.copy(sort = sorts[which])
+                dialog.dismiss()
+                render()
+            }
+            .show()
+    }
+
+    private fun sortLabel(sort: RecordingSort) = activity.getString(
+        when (sort) {
+            RecordingSort.NEWEST -> R.string.sort_newest
+            RecordingSort.OLDEST -> R.string.sort_oldest
+            RecordingSort.QUALITY -> R.string.sort_quality
+            RecordingSort.LOCATION -> R.string.sort_location
+            RecordingSort.TAG -> R.string.sort_tag
+        },
+    )
+
+    /** A one-choice list of [values] (plus "Any") for a filter; [apply] stores the pick and the list redraws. */
+    private fun pick(title: Int, values: List<String>, current: String?, label: (String) -> String, apply: (String?) -> Unit) {
+        if (values.isEmpty()) {
+            Toast.makeText(activity, R.string.filter_none_yet, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val items = listOf<String?>(null) + values
+        MaterialAlertDialogBuilder(activity)
+            .setTitle(title)
+            .setSingleChoiceItems(
+                items.map { it?.let(label) ?: activity.getString(R.string.filter_any) }.toTypedArray(),
+                items.indexOf(current).coerceAtLeast(0),
+            ) { dialog, which ->
+                apply(items[which])
+                dialog.dismiss()
+                render()
+            }
+            .show()
     }
 
     fun show(newEntries: List<RecordingEntry>) {
@@ -93,8 +167,12 @@ class RecordingsList(
 
     private fun render() {
         searchLayout.visibility = if (entries.isEmpty()) View.GONE else View.VISIBLE
-        // Searching looks through everything kept; otherwise just the newest few.
-        val shown = if (query.isEmpty()) entries.take(SHOWN) else entries.filter(::matches)
+        filters.visibility = searchLayout.visibility
+        bindFilterChips()
+        // Searching or filtering looks through everything kept; otherwise just the newest few.
+        val ordered = filter.apply(entries)
+        val shown = if (filter.isFiltering || filter.sort != RecordingSort.NEWEST) ordered else ordered.take(SHOWN)
+        empty.setText(if (entries.isEmpty()) R.string.recordings_empty else R.string.recordings_no_match)
         empty.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
         container.removeAllViews()
         val inflater = LayoutInflater.from(activity)
@@ -137,13 +215,26 @@ class RecordingsList(
         }
     }
 
-    private fun matches(entry: RecordingEntry) =
-        listOfNotNull(entry.name, entry.text ?: entry.preview).any { it.contains(query, ignoreCase = true) }
+    /** Each chip shows its current choice, and is highlighted while it narrows the list. */
+    private fun bindFilterChips() {
+        sortChip.text = activity.getString(R.string.sort_chip, sortLabel(filter.sort))
+        fun bind(chip: Chip, title: Int, value: String?) {
+            chip.text = if (value == null) activity.getString(title) else "${activity.getString(title)}: $value"
+            chip.isChecked = value != null
+        }
+        bind(tagChip, R.string.filter_tag, filter.tag)
+        bind(qualityChip, R.string.filter_quality, filter.quality?.let(::qualityLabel))
+        bind(placeChip, R.string.filter_location, filter.place)
+    }
 
     private fun row(inflater: LayoutInflater, entry: RecordingEntry): View {
         val view = inflater.inflate(R.layout.item_recording, container, false)
         view.findViewById<TextView>(R.id.recording_title).text =
             "${whenText(entry.recordedAtMs)} · ${clock(entry.durationSec)}"
+        val meta = view.findViewById<TextView>(R.id.recording_meta)
+        val details = listOfNotNull(entry.quality?.let(::qualityLabel), entry.place)
+        meta.text = details.joinToString(" · ")
+        meta.visibility = if (details.isEmpty()) View.GONE else View.VISIBLE
 
         val preview = view.findViewById<TextView>(R.id.recording_preview)
         val failure = entry.error.takeIf { entry.transcript == TranscriptState.FAILED }
@@ -152,11 +243,20 @@ class RecordingsList(
             // A failed transcript shows why, in place, rather than only on a long-press.
             preview.text = failure
             preview.setTextColor(MaterialColors.getColor(preview, com.google.android.material.R.attr.colorError))
-            preview.setOnClickListener { showErrorDialog(entry) }
         } else {
             preview.text = entry.preview
             preview.setTextColor(MaterialColors.getColor(preview, com.google.android.material.R.attr.colorOnSurface))
-            preview.setOnClickListener { showTranscriptDialog(entry) }
+        }
+        // Tapping the row opens what there is to read: the transcript, or why it failed.
+        (view as MaterialCardView).apply {
+            isClickable = true
+            setOnClickListener {
+                when (entry.transcript) {
+                    TranscriptState.DONE -> showTranscriptDialog(entry)
+                    TranscriptState.FAILED -> showErrorDialog(entry)
+                    else -> Unit
+                }
+            }
         }
 
         val play = view.findViewById<ImageButton>(R.id.play_button)
@@ -172,6 +272,7 @@ class RecordingsList(
 
         bindSummaryFailure(view, entry)
         bindStatus(view.findViewById(R.id.recording_status_chip), entry)
+        bindTags(view.findViewById(R.id.recording_chips), entry.tags, inflater)
         return view
     }
 
@@ -195,6 +296,23 @@ class RecordingsList(
         retry.setOnClickListener {
             retry.isEnabled = false
             PebbleListenerService.retrySummary(activity, entry.name)
+        }
+    }
+
+    /** One muted-colour chip per tag, after the status chip; tapping one filters the list to it. */
+    private fun bindTags(group: ViewGroup, tags: List<String>, inflater: LayoutInflater) {
+        val night = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        tags.forEach { tag ->
+            val colors = tagColors(tag, night)
+            val chip = inflater.inflate(R.layout.item_tag_chip, group, false) as Chip
+            chip.text = tag
+            chip.chipBackgroundColor = ColorStateList.valueOf(colors.background)
+            chip.chipStrokeWidth = 0f
+            chip.setTextColor(colors.text)
+            chip.isClickable = true
+            chip.setOnClickListener { filter = filter.copy(tag = tag); render() }
+            group.addView(chip)
         }
     }
 
@@ -257,13 +375,20 @@ class RecordingsList(
                 menu.menu.add(0, i, i, activity.getString(R.string.menu_retranscribe, engineName(engine)))
             }
         }
+        if (entry.transcript == TranscriptState.PENDING) {
+            menu.menu.add(0, MENU_CANCEL, MENU_CANCEL, R.string.menu_cancel_transcription)
+        }
         if (entry.transcript == TranscriptState.DONE && (entry.transcriptUri != null || entry.text != null)) {
             menu.menu.add(0, MENU_RENAME, MENU_RENAME, R.string.menu_rename_speakers)
         }
-        menu.menu.add(0, MENU_DELETE, MENU_DELETE, R.string.menu_delete)
+        menu.menu.add(0, MENU_TAGS, MENU_TAGS, R.string.menu_edit_tags)
+        // Last, whatever else the menu holds: the destructive item stays at the bottom.
+        menu.menu.add(0, MENU_DELETE, MENU_DELETE_ORDER, R.string.menu_delete)
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 MENU_RENAME -> renameSpeakers(entry)
+                MENU_CANCEL -> PebbleListenerService.cancelTranscription(activity, entry.name)
+                MENU_TAGS -> editTags(entry)
                 MENU_DELETE -> confirmDelete(entry)
                 else -> PebbleListenerService.retryTranscription(activity, entry.name, engines[item.itemId])
             }
@@ -279,6 +404,68 @@ class RecordingsList(
             TranscriptionEngine.WHISPER -> R.string.engine_whisper_short
         },
     )
+
+    /**
+     * Ticks tags on or off from the ones already in use; "New tag…" adds one to the choices (ticked)
+     * and comes back here. With no tags anywhere yet it goes straight to naming the first.
+     */
+    private fun editTags(
+        entry: RecordingEntry,
+        available: List<String> = (entries.allTags() + entry.tags).distinct().sorted(),
+        selected: Set<String> = entry.tags.toSet(),
+    ) {
+        if (available.isEmpty()) return newTag(entry, available, selected)
+        val chosen = selected.toMutableSet()
+        val dialog = MaterialAlertDialogBuilder(activity)
+            .setTitle(R.string.edit_tags_title)
+            .setMultiChoiceItems(available.toTypedArray(), BooleanArray(available.size) { available[it] in chosen }) { _, which, on ->
+                if (on) chosen += available[which] else chosen -= available[which]
+            }
+            .setPositiveButton(R.string.ok) { _, _ ->
+                val tags = normalizeTags(available.filter { it in chosen })
+                RecordingLog.update(activity, entry.name) { it.copy(tags = tags) }
+            }
+            .setNeutralButton(R.string.new_tag_button) { _, _ -> newTag(entry, available, chosen) }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+        // Long-press a tag to remove it from every recording.
+        dialog.listView.setOnItemLongClickListener { _, _, position, _ ->
+            val tag = available[position]
+            MaterialAlertDialogBuilder(activity)
+                .setMessage(activity.getString(R.string.delete_tag_confirm, tag))
+                .setPositiveButton(R.string.delete) { _, _ ->
+                    RecordingLog.removeTag(activity, tag)
+                    if (filter.tag == tag) filter = filter.copy(tag = null)
+                    dialog.dismiss()
+                    editTags(entry, available - tag, chosen - tag)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+            true
+        }
+    }
+
+    private fun newTag(entry: RecordingEntry, available: List<String>, selected: Set<String>) {
+        val padding = (20 * activity.resources.displayMetrics.density).toInt()
+        val field = EditText(activity).apply {
+            hint = activity.getString(R.string.new_tag_hint)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+        }
+        val box = LinearLayout(activity).apply {
+            setPadding(padding, padding / 2, padding, 0)
+            addView(field, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        MaterialAlertDialogBuilder(activity)
+            .setTitle(R.string.new_tag_button)
+            .setView(box)
+            .setPositiveButton(R.string.ok) { _, _ ->
+                val tag = normalizeTags(listOf(field.text.toString())).firstOrNull()
+                if (tag != null) editTags(entry, (available + tag).distinct().sorted(), selected + tag)
+                else editTags(entry, available, selected)
+            }
+            .setNegativeButton(R.string.cancel) { _, _ -> if (available.isNotEmpty()) editTags(entry, available, selected) }
+            .show()
+    }
 
     private fun renameSpeakers(entry: RecordingEntry) {
         val uri = entry.transcriptUri?.let(Uri::parse)
@@ -409,6 +596,10 @@ class RecordingsList(
             view.findViewById<View>(R.id.transcript_summarize_button).setOnClickListener {
                 dialog.dismiss()
                 PebbleListenerService.retrySummary(activity, entry.name)
+            }
+            view.findViewById<View>(R.id.transcript_auto_tag_button).setOnClickListener {
+                dialog.dismiss()
+                PebbleListenerService.autoTag(activity, entry.name)
             }
             view.findViewById<View>(R.id.transcript_share_button).setOnClickListener {
                 dialog.dismiss()

@@ -1,7 +1,9 @@
 package com.pebblerecorder.app.recording
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
@@ -14,6 +16,7 @@ import android.util.Log
 class AudioRecorder(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private var outputFile: ParcelFileDescriptor? = null
+    private val bluetooth = BluetoothMicRoute(context)
 
     // Recording clock (SystemClock.elapsedRealtime, ms). Pauses are subtracted so the watch can
     // re-sync its timer after it was closed or disconnected mid-recording.
@@ -30,25 +33,45 @@ class AudioRecorder(private val context: Context) {
 
     /** Throws if the recorder can't be set up; the caller then cleans up with [release]. */
     fun start(target: RecordingTarget, format: RecordingFormat) {
-        val pfd = ParcelFileDescriptor.open(
-            target.file,
-            ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE,
-        )
-        outputFile = pfd
         this.target = target
-
-        recorder = MediaRecorder(context).apply {
-            setAudioSource(MediaRecorder.AudioSource.MIC)
-            format.configure(this, RecordingSettings.quality(context))
-            RecordingSettings.preferredMic(context)?.let { setPreferredDevice(it) }
-            setOutputFile(pfd.fileDescriptor)
-            prepare()
-            start()
+        val mic = RecordingSettings.preferredMic(context)
+        bluetooth.begin(mic) // a Bluetooth headset needs its voice link up before it can be recorded
+        val channels = RecordingSettings.channelsFor(context, mic ?: RecordingSettings.recordingDevice(context))
+        recorder = try {
+            open(target, format, mic, channels)
+        } catch (e: Exception) {
+            if (channels == 1) throw e
+            // Not every phone can capture two channels from every mic: one is better than none.
+            Log.w(TAG, "Stereo recording failed to start, falling back to mono", e)
+            open(target, format, mic, 1)
         }
 
         startedAt = SystemClock.elapsedRealtime()
         pausedTotalMs = 0
         pausedAt = 0
+    }
+
+    private fun open(target: RecordingTarget, format: RecordingFormat, mic: AudioDeviceInfo?, channels: Int): MediaRecorder {
+        outputFile?.close()
+        val pfd = ParcelFileDescriptor.open(
+            target.file,
+            ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE,
+        )
+        outputFile = pfd
+        val recorder = newMediaRecorder()
+        try {
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            format.configure(recorder, RecordingSettings.quality(context), channels)
+            // Choosing the input needs Android 9; before that Android always picks it.
+            if (mic != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) recorder.setPreferredDevice(mic)
+            recorder.setOutputFile(pfd.fileDescriptor)
+            recorder.prepare()
+            recorder.start()
+        } catch (e: Exception) {
+            recorder.release()
+            throw e
+        }
+        return recorder
     }
 
     fun pause() {
@@ -83,6 +106,7 @@ class AudioRecorder(private val context: Context) {
             Log.w(TAG, "Failed to close output file descriptor", e)
         }
         outputFile = null
+        bluetooth.end()
         target = null
         isPaused = false
     }
@@ -94,6 +118,18 @@ class AudioRecorder(private val context: Context) {
     }
 
     fun sizeBytes(): Long = target?.file?.length() ?: 0L
+
+    /** Asks for [device] mid-recording, e.g. when a mic that dropped out comes back. */
+    fun reroute(device: AudioDeviceInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { recorder?.setPreferredDevice(device) }
+    }
+
+    /** The input Android actually routed the recording to, which can differ from the one asked for. */
+    fun routedDevice(): AudioDeviceInfo? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { recorder?.routedDevice }.getOrNull() else null
+
+    private fun newMediaRecorder(): MediaRecorder =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
 
     /** Peak amplitude (0..32767) since the last call. */
     fun maxAmplitude(): Int? = runCatching { recorder?.maxAmplitude }.getOrNull()

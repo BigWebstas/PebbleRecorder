@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <string>
+#include <atomic>
 #include <vector>
 
 #include "whisper.h"
@@ -12,6 +13,13 @@
 namespace {
 
 // whisper_full reports progress on the calling thread, so the JNIEnv from the JNI call stays valid.
+// Set from Kotlin to stop a run in progress; whisper polls it between its steps.
+std::atomic<bool> cancelRequested{false};
+
+bool shouldAbort(void *) {
+    return cancelRequested.load();
+}
+
 struct ProgressTarget {
     JNIEnv *env;
     jobject callback;
@@ -42,10 +50,17 @@ Java_com_pebblerecorder_app_transcription_WhisperLib_free(JNIEnv *, jclass, jlon
     whisper_free(reinterpret_cast<whisper_context *>(handle));
 }
 
-// Returns the transcript, or null if whisper failed.
+JNIEXPORT void JNICALL
+Java_com_pebblerecorder_app_transcription_WhisperLib_setCancelled(JNIEnv *, jclass, jboolean cancelled) {
+    cancelRequested.store(cancelled);
+}
+
+// Returns the transcript, or null if whisper failed (or was cancelled). With timestamps, each
+// segment is its own line, "[[startMs endMs]]text", for Kotlin to label by speaker channel.
 JNIEXPORT jstring JNICALL
 Java_com_pebblerecorder_app_transcription_WhisperLib_transcribe(
-        JNIEnv *env, jclass, jlong handle, jshortArray samples, jint length, jint threads, jboolean diarize, jobject progress) {
+        JNIEnv *env, jclass, jlong handle, jshortArray samples, jint length, jint threads, jboolean diarize,
+        jboolean timestamps, jobject progress) {
     auto *ctx = reinterpret_cast<whisper_context *>(handle);
 
     whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
@@ -59,6 +74,7 @@ Java_com_pebblerecorder_app_transcription_WhisperLib_transcribe(
     params.no_context = true;
     params.tdrz_enable = diarize;
     ProgressTarget target{env, progress, env->GetMethodID(env->GetObjectClass(progress), "onProgress", "(I)V")};
+    params.abort_callback = shouldAbort;
     params.progress_callback = onProgress;
     params.progress_callback_user_data = &target;
 
@@ -77,7 +93,13 @@ Java_com_pebblerecorder_app_transcription_WhisperLib_transcribe(
     std::string text;
     int segments = whisper_full_n_segments(ctx);
     for (int i = 0; i < segments; i++) {
+        if (timestamps) {
+            // whisper counts time in 10 ms steps.
+            text += "[[" + std::to_string(whisper_full_get_segment_t0(ctx, i) * 10) + " " +
+                    std::to_string(whisper_full_get_segment_t1(ctx, i) * 10) + "]]";
+        }
         text += whisper_full_get_segment_text(ctx, i);
+        if (timestamps) text += "\n";
         // Same marker whisper.cpp's own CLI prints; Kotlin turns it into speaker labels.
         if (diarize && whisper_full_get_segment_speaker_turn_next(ctx, i)) text += " [SPEAKER_TURN]";
     }

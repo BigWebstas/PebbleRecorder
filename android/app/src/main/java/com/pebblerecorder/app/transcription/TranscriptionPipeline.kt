@@ -22,6 +22,9 @@ import com.pebblerecorder.app.recording.MAX_TEXT
 import com.pebblerecorder.app.recording.RecordingBackup
 import com.pebblerecorder.app.recording.RecordingEntry
 import com.pebblerecorder.app.recording.RecordingLog
+import com.pebblerecorder.app.recording.RecordingQuality
+import com.pebblerecorder.app.recording.RecordingSettings
+import com.pebblerecorder.app.recording.normalizeTags
 import com.pebblerecorder.app.recording.RecordingTarget
 import com.pebblerecorder.app.recording.TranscriptState
 import com.pebblerecorder.app.recording.createRecordingTarget
@@ -34,9 +37,13 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -64,6 +71,9 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
      */
     private val pending = CopyOnWriteArraySet<RecordingTarget>()
 
+    /** The running transcription of each recording, so [cancel] can stop it. */
+    private val jobs = ConcurrentHashMap<String, Job>()
+
     /** Told (true/false) whenever a transcription finishes or fails, e.g. so the watch can buzz. */
     var onFinished: ((Boolean) -> Unit)? = null
 
@@ -87,7 +97,12 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
      * transcript shouldn't cost the user their audio. Progress is tracked in [RecordingLog] for the
      * main screen's list.
      */
-    fun finish(target: RecordingTarget, location: Location?, bookmarks: List<Int> = emptyList()) {
+    fun finish(
+        target: RecordingTarget,
+        location: Location?,
+        bookmarks: List<Int> = emptyList(),
+        quality: RecordingQuality? = RecordingSettings.quality(context),
+    ) {
         pending.add(target)
         val name = target.displayName
         RecordingLog.load(context)
@@ -102,20 +117,24 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
                 recordedAtMs = recordedAt,
                 durationSec = durationSeconds(target.file),
                 sizeBytes = target.file.length(),
+                quality = quality?.name,
                 transcript = if (enabled) TranscriptState.PENDING else TranscriptState.NONE,
             ),
         )
-        scope.launch(Dispatchers.IO) {
+        launchTracked(name, undo = { it.copy(transcript = TranscriptState.NONE) }) {
             try {
                 if (enabled) {
                     transcribe(target.uri, target.file, bookmarks = bookmarks)
+                        .also { ensureActive() }
                         .onSuccess { transcript ->
-                            val locationTag = location?.let {
-                                runCatching { reverseGeocodeTag(it) }.getOrNull()
-                            }
+                            val address = location?.let { runCatching { reverseGeocode(it) }.getOrNull() }
+                            val locationTag = address?.getAddressLine(0)
+                                ?.filter { it.isLetterOrDigit() }?.takeIf { it.isNotEmpty() }?.let { "#$it" }
+                            val place = address?.let { it.locality ?: it.subAdminArea ?: it.adminArea }
+                            if (place != null) RecordingLog.update(context, name) { it.copy(place = place) }
                             val markdown = transcriptMarkdown(
                                 transcript, recordedAt, location?.latitude, location?.longitude,
-                                locationTag, summaryFor(name, transcript), bookmarks,
+                                locationTag, summaryFor(name, transcript)?.text, bookmarks,
                             )
                             target.transcriptFile.writeText(markdown)
                             Log.d(TAG, "Transcribed $name")
@@ -140,6 +159,32 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
     }
 
     /**
+     * Runs [block] as the transcription job of [name]. If it is cancelled, [undo] puts the list
+     * entry back from "transcribing" - the block's own `finally` still runs, so audio is delivered.
+     */
+    private fun launchTracked(name: String, undo: (RecordingEntry) -> RecordingEntry, block: suspend CoroutineScope.() -> Unit) {
+        val job = scope.launch(Dispatchers.IO) {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                RecordingLog.update(context, name, undo)
+                throw e
+            }
+        }
+        jobs[name] = job
+        job.invokeOnCompletion { jobs.remove(name, job) }
+    }
+
+    /** Stops the transcription of [name], whether it is running or still waiting its turn. */
+    fun cancel(name: String) {
+        jobs[name]?.cancel()
+        // The on-device engine is native code that only stops when told to. Telling it while a
+        // different recording runs would stop the wrong one, so only when this one is running or idle.
+        val running = TranscriptionStatus.active.value?.name
+        if (running == null || running == name) WhisperTranscriber.cancel()
+    }
+
+    /**
      * Transcribes the already-delivered recording [name] again - after a failure, or with a
      * different [engine] - copying its audio back out of the recording folder. An existing
      * transcript is overwritten in place. Fails if a sync tool has since taken the audio away.
@@ -153,7 +198,9 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
             return
         }
         RecordingLog.update(context, name) { it.copy(transcript = TranscriptState.PENDING, error = null, tooLarge = false) }
-        scope.launch(Dispatchers.IO) {
+        // Cancelling puts the entry back as it was: a good transcript stays, a failure stays a failure.
+        val undo = { e: RecordingEntry -> e.copy(transcript = entry.transcript, error = entry.error, tooLarge = entry.tooLarge) }
+        launchTracked(name, undo) {
             val audio = File(context.cacheDir, name)
             val transcriptFile = File(context.cacheDir, transcriptNameFor(name))
             try {
@@ -169,12 +216,13 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
                 }
                 if (copied.isFailure) {
                     markFailed(name, IllegalStateException("The audio file isn't in the recording folder any more"))
-                    return@launch
+                    return@launchTracked
                 }
                 transcribe(Uri.fromFile(audio), audio, engine ?: TranscriptionPrefs.engine(context))
+                    .also { ensureActive() }
                     .onSuccess { transcript ->
                         val markdown = transcriptMarkdown(
-                            transcript, entry.recordedAtMs, null, null, null, summaryFor(name, transcript), emptyList(),
+                            transcript, entry.recordedAtMs, null, null, null, summaryFor(name, transcript)?.text, emptyList(),
                         )
                         val existing = entry.transcriptUri?.let(Uri::parse)
                         val written = if (existing != null && TranscriptFiles.write(context, existing, markdown)) {
@@ -198,9 +246,10 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
 
     /**
      * The summary to put above the transcript, or null if summaries are off or the provider
-     * failed. The outcome is recorded on the list entry so a failure shows on the row.
+     * failed. The outcome is recorded on the list entry so a failure shows on the row, and the
+     * tags the model chose are added to the entry's own.
      */
-    private suspend fun summaryFor(name: String, transcript: String, force: Boolean = false): String? {
+    private suspend fun summaryFor(name: String, transcript: String, force: Boolean = false): Summarizer.Summary? {
         if (!force && !TranscriptionPrefs.summaryEnabled(context)) {
             RecordingLog.update(context, name) { it.copy(summaryError = null) }
             return null
@@ -208,9 +257,37 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
         val result = Summarizer.summarize(context, transcript)
         result.onFailure { Log.w(TAG, "Summary failed", it) }
         RecordingLog.update(context, name) {
-            it.copy(summaryError = result.exceptionOrNull()?.let { e -> e.message ?: e.javaClass.simpleName })
+            it.copy(
+                summaryError = result.exceptionOrNull()?.let { e -> e.message ?: e.javaClass.simpleName },
+                tags = normalizeTags(it.tags + result.getOrNull()?.tags.orEmpty()),
+            )
         }
         return result.getOrNull()
+    }
+
+    /** The saved transcript file of [name]: the private backup copy, else the delivered file. */
+    private fun savedTranscript(name: String, uri: Uri?): String? =
+        RecordingBackup.transcript(context, name).takeIf { it.length() > 0L }?.readText()
+            ?: uri?.let { TranscriptFiles.read(context, it) }
+
+    /** Has the summary provider choose tags for the saved transcript of [name]; they are added to its own. */
+    fun autoTag(name: String) {
+        val entry = RecordingLog.entries.value.firstOrNull { it.name == name } ?: return
+        scope.launch(Dispatchers.IO) {
+            val saved = savedTranscript(name, entry.transcriptUri?.let(Uri::parse))
+                ?: return@launch toast(context.getString(R.string.auto_tag_failed_toast, "no transcript"))
+            toast(context.getString(R.string.auto_tagging_toast))
+            val inUse = RecordingLog.entries.value.flatMap { it.tags }.distinct().sorted()
+            Summarizer.suggestTags(context, splitTranscriptMarkdown(saved).transcript, inUse)
+                .onSuccess { tags ->
+                    RecordingLog.update(context, name) { it.copy(tags = normalizeTags(it.tags + tags)) }
+                    toast(context.getString(R.string.auto_tag_done_toast))
+                }
+                .onFailure {
+                    Log.w(TAG, "Auto tag failed", it)
+                    toast(context.getString(R.string.auto_tag_failed_toast, it.message ?: it.javaClass.simpleName))
+                }
+        }
     }
 
     /**
@@ -221,8 +298,7 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
         val entry = RecordingLog.entries.value.firstOrNull { it.name == name } ?: return
         scope.launch(Dispatchers.IO) {
             val uri = entry.transcriptUri?.let(Uri::parse)
-            val saved = RecordingBackup.transcript(context, name).takeIf { it.length() > 0L }?.readText()
-                ?: uri?.let { TranscriptFiles.read(context, it) }
+            val saved = savedTranscript(name, uri)
             if (saved == null) {
                 RecordingLog.update(context, name) {
                     it.copy(summaryError = "The transcript file isn't in the recording folder any more")
@@ -233,7 +309,7 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
             val parts = splitTranscriptMarkdown(saved)
             toast(context.getString(R.string.summarizing_toast))
             // Asked for by hand, so it runs even with summaries off for new recordings.
-            val summary = summaryFor(name, parts.transcript, force = true)
+            val summary = summaryFor(name, parts.transcript, force = true)?.text
             if (summary == null) {
                 val why = RecordingLog.entries.value.firstOrNull { it.name == name }?.summaryError ?: ""
                 toast(context.getString(R.string.summary_failed_toast, why))
@@ -256,12 +332,33 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
         file: File,
         engine: TranscriptionEngine = TranscriptionPrefs.engine(context),
         bookmarks: List<Int> = emptyList(),
-    ): Result<String> =
-        when (engine) {
-            TranscriptionEngine.GEMINI -> tracked(file, "Gemini") { GeminiTranscriber.transcribe(context, uri, bookmarks) }
+    ): Result<String> {
+        val channels = if (engine == TranscriptionEngine.OPENAI) null else speakerChannels(file)
+        val labels = RecordingSettings.channelLabels(context)
+        return when (engine) {
+            TranscriptionEngine.GEMINI -> tracked(file, "Gemini") {
+                GeminiTranscriber.transcribe(context, uri, bookmarks, channels?.let { SpeakerTimeline(it.turns(), labels) })
+            }
+            // OpenAI's transcription models don't label speakers at all, so there's nothing to steer.
             TranscriptionEngine.OPENAI -> tracked(file, "OpenAI") { OpenAiTranscriber.transcribe(context, uri) }
-            TranscriptionEngine.WHISPER -> WhisperTranscriber.transcribe(context, file)
+            TranscriptionEngine.WHISPER -> WhisperTranscriber.transcribe(context, file, channels, labels)
         }
+    }
+
+    /**
+     * How loud each channel is over time, if speaker channels are on and [file] holds two genuinely
+     * different channels (one person per mic); null otherwise, and the engine labels speakers its own way.
+     */
+    private suspend fun speakerChannels(file: File): ChannelActivity? {
+        if (!RecordingSettings.speakerChannels(context) || AudioDecoder.channelCount(file) != 2) return null
+        return withContext(Dispatchers.Default) {
+            runCatching { AudioDecoder.meterChannels(file).result() }
+                .onFailure { Log.w(TAG, "Couldn't measure the channels of ${file.name}", it) }
+                .getOrNull()
+                ?.takeIf { it.isDistinct }
+                .also { Log.d(TAG, "Speaker channels for ${file.name}: ${if (it != null) "two mics" else "not usable"}") }
+        }
+    }
 
     /** Shows [file] as in progress with a cloud engine for as long as [block] runs. */
     private suspend fun tracked(file: File, engine: String, block: suspend () -> Result<String>): Result<String> {
@@ -322,16 +419,11 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
         pending.clear()
     }
 
-    /** Reverse-geocodes into a single hashtag, e.g. "#1600AmphitheatrePkwyMountainView". */
-    private suspend fun reverseGeocodeTag(location: Location): String? {
+    private suspend fun reverseGeocode(location: Location): Address? {
         if (!Geocoder.isPresent()) {
             return null
         }
-        val addressLine = getFirstAddress(Geocoder(context, Locale.getDefault()), location)
-            ?.getAddressLine(0)
-            ?: return null
-        val tag = addressLine.filter { it.isLetterOrDigit() }
-        return tag.takeIf { it.isNotEmpty() }?.let { "#$it" }
+        return getFirstAddress(Geocoder(context, Locale.getDefault()), location)
     }
 
     private suspend fun getFirstAddress(geocoder: Geocoder, location: Location): Address? {

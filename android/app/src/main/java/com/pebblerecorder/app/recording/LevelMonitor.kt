@@ -44,7 +44,10 @@ class LevelMonitor(private val context: Context) {
                     MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, SAMPLE_RATE, // 1 s of 16-bit samples
                 )
-                RecordingSettings.preferredMic(context)?.let { buffer.preferredDevice = it }
+                // Not a Bluetooth mic: its voice link is only opened for a recording, not for this meter.
+                RecordingSettings.preferredMic(context)
+                    ?.takeUnless { MicKind.of(it) == MicKind.BLUETOOTH }
+                    ?.let { buffer.preferredDevice = it }
                 if (buffer.state != AudioRecord.STATE_INITIALIZED) {
                     buffer.release()
                     return null

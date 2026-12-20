@@ -36,6 +36,14 @@
             android:textAppearance="?attr/textAppearanceTitleSmall" />
 
         <TextView
+            android:id="@+id/recording_meta"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:alpha="0.7"
+            android:textAppearance="?attr/textAppearanceLabelMedium" />
+
+        <TextView
             android:id="@+id/recording_preview"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -64,13 +72,22 @@
             android:text="@string/retry_summary_button"
             android:visibility="gone" />
 
-        <com.google.android.material.chip.Chip
-            android:id="@+id/recording_status_chip"
-            style="@style/Widget.Material3.Chip.Assist"
-            android:layout_width="wrap_content"
+        <!-- The status chip, then one chip per tag; wraps onto more lines when there are many. -->
+        <com.google.android.material.chip.ChipGroup
+            android:id="@+id/recording_chips"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:textAppearance="?attr/textAppearanceLabelMedium" />
+            app:chipSpacingHorizontal="6dp"
+            app:chipSpacingVertical="0dp">
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/recording_status_chip"
+                style="@style/Widget.Material3.Chip.Assist"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textAppearance="?attr/textAppearanceLabelMedium" />
+        </com.google.android.material.chip.ChipGroup>
     </LinearLayout>
 
     <ImageButton

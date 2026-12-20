@@ -57,4 +57,15 @@ class SilenceTrimmerTest {
         val padded = audio + ShortArray(5 * rate) { 9830 }
         assertEquals(2 * rate + (0.4 * rate).toInt(), SilenceTrimmer.trim(padded, audio.size))
     }
+
+    @Test
+    fun cutsMapTrimmedTimesBackToTheOriginal() {
+        val input = tone(2) + silence(10.0) + tone(2)
+        val cuts = SilenceTrimmer.TrimCuts()
+        SilenceTrimmer.trim(input.copyOf(), input.size, cuts)
+        // Before the cut nothing moves; after it, everything is 9.6 s later in the original.
+        assertEquals(1000L, cuts.toOriginalMs(1000))
+        assertEquals(2400L + 9600L, cuts.toOriginalMs(2400))
+        assertEquals(13_000L, cuts.toOriginalMs(3400))
+    }
 }

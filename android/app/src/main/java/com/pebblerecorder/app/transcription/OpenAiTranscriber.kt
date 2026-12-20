@@ -9,8 +9,6 @@ import java.io.IOException
 import java.net.URL
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 private const val TAG = "OpenAiTranscriber"
 private const val API_URL = "https://api.openai.com/v1/audio/transcriptions"
@@ -27,27 +25,27 @@ object OpenAiTranscriber {
         withRetries(TAG) { TranscriptionStatus.sending(1, 1); transcribeOnce(context, audioUri) }
 
     private suspend fun transcribeOnce(context: Context, audioUri: Uri): Result<String> =
-        withContext(Dispatchers.IO) {
+        cancellableIo { guard ->
             try {
                 val apiKey = TranscriptionPrefs.openAiApiKey(context)
-                    ?: return@withContext Result.failure(IllegalStateException("No OpenAI API key configured"))
+                    ?: return@cancellableIo Result.failure(IllegalStateException("No OpenAI API key configured"))
                 checkSize(sizeOf(context, audioUri), MAX_AUDIO_BYTES, "OpenAI")
-                    ?.let { return@withContext Result.failure(it) }
+                    ?.let { return@cancellableIo Result.failure(it) }
                 val audio = context.contentResolver.openInputStream(audioUri)?.use { it.readBytes() }
-                    ?: return@withContext Result.failure(IllegalStateException("Could not read recording"))
+                    ?: return@cancellableIo Result.failure(IllegalStateException("Could not read recording"))
                 checkSize(audio.size.toLong(), MAX_AUDIO_BYTES, "OpenAI")
-                    ?.let { return@withContext Result.failure(it) }
+                    ?.let { return@cancellableIo Result.failure(it) }
                 val name = audioUri.lastPathSegment ?: "recording.m4a"
                 val (code, body) = try {
-                    post(apiKey, name, RecordingFormat.mimeTypeOf(name), audio)
+                    post(apiKey, name, RecordingFormat.mimeTypeOf(name), audio, guard)
                 } catch (e: IOException) {
-                    return@withContext Result.failure(
+                    return@cancellableIo Result.failure(
                         RetryableTranscriptionException("Network error calling OpenAI API", e),
                     )
                 }
                 if (code !in 200..299) {
                     val message = "OpenAI API returned HTTP $code: $body"
-                    return@withContext Result.failure(
+                    return@cancellableIo Result.failure(
                         if (isRetryableStatus(code)) RetryableTranscriptionException(message)
                         else IllegalStateException(message),
                     )
@@ -60,9 +58,16 @@ object OpenAiTranscriber {
         }
 
     /** Multipart upload; `response_format=text` makes the reply the bare transcript. */
-    private fun post(apiKey: String, fileName: String, mimeType: String, audio: ByteArray): Pair<Int, String> {
+    private fun post(
+        apiKey: String,
+        fileName: String,
+        mimeType: String,
+        audio: ByteArray,
+        guard: ConnectionGuard,
+    ): Pair<Int, String> {
         val boundary = "pebble-${UUID.randomUUID()}"
         val connection = URL(API_URL).openConnection() as HttpsURLConnection
+        guard.track(connection)
         try {
             connection.requestMethod = "POST"
             connection.setRequestProperty("Authorization", "Bearer $apiKey")

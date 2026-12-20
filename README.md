@@ -25,7 +25,12 @@ to a folder you choose — no need to touch your phone.
 - Live spectrogram (Android 10+) with a mic level bar. A marker on the bar shows the silence
   threshold used by auto-stop.
 - Auto-stop after a set length or after silence. Optional Do Not Disturb while recording.
-- Choose the microphone, format (AAC or Opus) and quality under **Show advanced**.
+- Choose the microphone (built-in, wired, USB or Bluetooth), format (AAC or Opus) and quality
+  under **Show advanced**. When an external mic is in use, the app and the watch say so.
+- Two-transmitter receivers (e.g. DJI Mic Mini in stereo mode): record each transmitter on its own
+  channel and the transcript names who spoke from whose mic was louder (on-device Whisper and Gemini).
+- Dropout warnings: the watch buzzes and the phone notifies if the external mic is unplugged, loses
+  its link, or goes silent (a transmitter out of range), and again when it's back.
 - Recordings stay in private storage until transcription finishes, then the audio and transcript
   appear together in your folder (no half-synced files).
 

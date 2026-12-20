@@ -19,7 +19,7 @@ internal object SilenceTrimmer {
      * because a long recording is most of the app's memory; the write position never passes the
      * read position, so nothing is overwritten before it has been copied.
      */
-    fun trim(samples: ShortArray, length: Int = samples.size): Int {
+    fun trim(samples: ShortArray, length: Int = samples.size, cuts: TrimCuts? = null): Int {
         val frames = length / FRAME
         val silent = BooleanArray(frames) { rms(samples, it * FRAME) < SILENCE_RMS }
 
@@ -33,6 +33,7 @@ internal object SilenceTrimmer {
                 if (gap >= MIN_GAP_FRAMES) {
                     // Keep the edges of the gap, drop the middle.
                     size = copy(samples, frame, KEEP_FRAMES, size)
+                    cuts?.add(size, (gap - 2 * KEEP_FRAMES) * FRAME)
                     size = copy(samples, end - KEEP_FRAMES, KEEP_FRAMES, size)
                     frame = end
                     continue
@@ -46,6 +47,36 @@ internal object SilenceTrimmer {
         val tail = length - frames * FRAME
         System.arraycopy(samples, frames * FRAME, samples, size, tail)
         return size + tail
+    }
+
+    /** Where [trim] cut, so a time in the trimmed audio can be turned back into one in the original. */
+    class TrimCuts {
+        private val positions = mutableListOf<Int>() // in the trimmed audio, ascending
+        private val removedBefore = mutableListOf<Long>() // total samples cut up to that position
+
+        internal fun add(position: Int, removed: Int) {
+            positions += position
+            removedBefore += (removedBefore.lastOrNull() ?: 0L) + removed
+        }
+
+        /** The original sample position of [trimmed]. */
+        fun toOriginal(trimmed: Long): Long {
+            var low = 0
+            var high = positions.size - 1
+            var found = -1
+            while (low <= high) {
+                val mid = (low + high) / 2
+                if (positions[mid] <= trimmed) {
+                    found = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            return trimmed + if (found < 0) 0L else removedBefore[found]
+        }
+
+        fun toOriginalMs(trimmedMs: Long): Long = toOriginal(trimmedMs * SAMPLE_RATE / 1000) * 1000 / SAMPLE_RATE
     }
 
     private fun copy(samples: ShortArray, startFrame: Int, frameCount: Int, size: Int): Int {

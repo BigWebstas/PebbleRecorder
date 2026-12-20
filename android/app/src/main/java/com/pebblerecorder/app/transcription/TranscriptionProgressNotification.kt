@@ -11,6 +11,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.pebblerecorder.app.R
+import com.pebblerecorder.app.connectivity.PebbleListenerService
 import com.pebblerecorder.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.collect
@@ -62,6 +63,11 @@ internal class TranscriptionProgressNotification(private val context: Context) {
                 } else {
                     "${active.label(context)} · ${context.getString(R.string.transcription_progress_percent, percent)}"
                 },
+            )
+            .addAction(
+                0,
+                context.getString(R.string.cancel),
+                PebbleListenerService.cancelTranscriptionPendingIntent(context, active.name),
             )
             .setProgress(100, percent ?: 0, percent == null)
             // The system keeps the elapsed time ticking, so it needn't be re-posted every second.

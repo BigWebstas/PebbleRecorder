@@ -42,6 +42,17 @@ class RecordingLogTest {
     }
 
     @Test
+    fun tagsQualityAndPlaceSurviveTheRoundTripAndDefaultEmpty() {
+        val entry = RecordingEntry("a.m4a", 1L, 60, tags = listOf("work", "idea"), quality = "HIGH", place = "Paris")
+        assertEquals(entry, RecordingLog.fromJson(JSONObject(RecordingLog.toJson(entry).toString())))
+        val old = JSONObject(RecordingLog.toJson(entry).toString()).apply { remove("tags"); remove("quality"); remove("place") }
+        val back = RecordingLog.fromJson(old)
+        assertEquals(emptyList<String>(), back.tags)
+        assertNull(back.quality)
+        assertNull(back.place)
+    }
+
+    @Test
     fun missingOptionalFieldsComeBackNull() {
         val bare = RecordingEntry("a.m4a", 1L, 0)
         val back = RecordingLog.fromJson(JSONObject(RecordingLog.toJson(bare).toString()))

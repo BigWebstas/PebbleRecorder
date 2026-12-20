@@ -34,6 +34,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.widget.TextViewCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
@@ -54,6 +55,7 @@ import com.pebblerecorder.app.recording.RecordingRetention
 import com.pebblerecorder.app.recording.RecordingSettings
 import com.pebblerecorder.app.recording.QuietMode
 import com.pebblerecorder.app.recording.RecordingState
+import com.pebblerecorder.app.recording.MicProblem
 import com.pebblerecorder.app.recording.RecordingStatus
 import com.pebblerecorder.app.recording.micSpectrum
 import com.pebblerecorder.app.settings.GeminiPrefs
@@ -182,6 +184,11 @@ class MainActivity : AppCompatActivity() {
             findViewById(R.id.recordings_empty),
             findViewById(R.id.recordings_search_layout),
             findViewById(R.id.recordings_search),
+            findViewById(R.id.recordings_filters),
+            findViewById(R.id.sort_chip),
+            findViewById(R.id.filter_tag_chip),
+            findViewById(R.id.filter_quality_chip),
+            findViewById(R.id.filter_place_chip),
             findViewById(R.id.recordings_storage_bar),
             findViewById(R.id.recordings_storage_text),
         )
@@ -257,6 +264,33 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // "External mic: USB (Blue Yeti)" whenever an external mic is recording, or would record.
+        val micIndicator = findViewById<TextView>(R.id.mic_indicator)
+        lifecycleScope.launch {
+            RecordingStatus.mic.collect {
+                // A mic was plugged in or out: offer it in (or drop it from) the settings list.
+                refreshMicDropdown()
+            }
+        }
+        // ...and in the error colour instead while that mic has dropped out mid-recording.
+        val normalColor = MaterialColors.getColor(micIndicator, androidx.appcompat.R.attr.colorPrimary)
+        val alertColor = MaterialColors.getColor(micIndicator, androidx.appcompat.R.attr.colorError)
+        lifecycleScope.launch {
+            RecordingStatus.mic.combine(RecordingStatus.micAlert) { mic, alert -> mic to alert }.collect { (mic, alert) ->
+                val text = when {
+                    alert?.problem == MicProblem.DISCONNECTED -> getString(R.string.mic_lost_indicator, alert.label)
+                    alert?.problem == MicProblem.SILENT -> getString(R.string.mic_silent_indicator, alert.label)
+                    mic != null && mic.kind.isExternal -> getString(R.string.mic_external_indicator, mic.label)
+                    else -> null
+                }
+                micIndicator.visibility = if (text == null) View.GONE else View.VISIBLE
+                micIndicator.text = text
+                val color = if (alert != null) alertColor else normalColor
+                micIndicator.setTextColor(color)
+                TextViewCompat.setCompoundDrawableTintList(micIndicator, ColorStateList.valueOf(color))
+            }
+        }
+
         // "01:23 · 1.2 MB" under the status while a recording exists (running or paused).
         lifecycleScope.launch {
             RecordingStatus.state.combine(RecordingStatus.progress) { state, progress -> state to progress }
@@ -273,12 +307,19 @@ class MainActivity : AppCompatActivity() {
         // "Transcribing… 42% · 00:12" with a bar while the on-device engine works on a recording.
         val transcriptionText = findViewById<TextView>(R.id.transcription_text)
         val transcriptionBar = findViewById<LinearProgressIndicator>(R.id.transcription_progress)
+        val transcriptionCancel = findViewById<View>(R.id.transcription_cancel)
         lifecycleScope.launch {
             TranscriptionStatus.active.collectLatest { active ->
                 val visibility = if (active == null) View.GONE else View.VISIBLE
                 transcriptionText.visibility = visibility
                 transcriptionBar.visibility = visibility
+                transcriptionCancel.visibility = visibility
                 if (active == null) return@collectLatest
+                transcriptionCancel.setOnClickListener {
+                    transcriptionCancel.isEnabled = false
+                    PebbleListenerService.cancelTranscription(this@MainActivity, active.name)
+                }
+                transcriptionCancel.isEnabled = true
                 if (active.percent == null) {
                     transcriptionBar.isIndeterminate = true
                 } else {
@@ -437,7 +478,7 @@ class MainActivity : AppCompatActivity() {
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!supported || !hasMic || state != RecordingState.RECORDING) return
-        micSpectrum().collect { spectrogram.addColumn(it) }
+        micSpectrum(this).collect { spectrogram.addColumn(it) }
     }
 
     /** Shows the error carried by a tapped "transcription failed" notification (see PebbleListenerService). */
@@ -475,6 +516,7 @@ class MainActivity : AppCompatActivity() {
             silenceLimits.indexOf(RecordingSettings.silenceMinutes(this)),
         ) { RecordingSettings.setSilenceMinutes(this, silenceLimits[it]) }
 
+        setUpMicExtras()
         setUpAutoDelete()
         findViewById<Button>(R.id.export_settings_button).setOnClickListener {
             exportSettings.launch("pebblerecorder-settings.json")
@@ -545,6 +587,29 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.webhook_regenerate_button).setOnClickListener {
             WebhookPrefs.regenerateToken(this)
             Toast.makeText(this, R.string.webhook_token_regenerated, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Speaker-per-transmitter labels (with names for the two channels) and mic dropout warnings. */
+    private fun setUpMicExtras() {
+        val namesBox = findViewById<View>(R.id.channel_names_box)
+        findViewById<MaterialSwitch>(R.id.speaker_channels_switch).apply {
+            isChecked = RecordingSettings.speakerChannels(this@MainActivity)
+            namesBox.visibility = if (isChecked) View.VISIBLE else View.GONE
+            setOnCheckedChangeListener { _, checked ->
+                RecordingSettings.setSpeakerChannels(this@MainActivity, checked)
+                namesBox.visibility = if (checked) View.VISIBLE else View.GONE
+            }
+        }
+        listOf(R.id.channel_name_1_input to 1, R.id.channel_name_2_input to 2).forEach { (id, channel) ->
+            findViewById<EditText>(id).apply {
+                setText(RecordingSettings.channelName(this@MainActivity, channel))
+                onTextChanged { RecordingSettings.setChannelName(this@MainActivity, channel, it) }
+            }
+        }
+        findViewById<MaterialSwitch>(R.id.dropout_warnings_switch).apply {
+            isChecked = RecordingSettings.dropoutWarnings(this@MainActivity)
+            setOnCheckedChangeListener { _, checked -> RecordingSettings.setDropoutWarnings(this@MainActivity, checked) }
         }
     }
 
