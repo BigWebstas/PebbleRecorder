@@ -6,7 +6,9 @@ import android.content.SharedPreferences
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaRecorder
+import android.media.MicrophoneInfo
 import android.os.Build
+import androidx.annotation.RequiresApi
 import com.pebblerecorder.app.R
 
 private const val PREFS_NAME = "recording_prefs"
@@ -109,8 +111,24 @@ enum class MicKind(val labelRes: Int) {
     }
 }
 
-/** The microphone a recording uses (or, while idle, will use): shown in the app and on the watch. */
-data class ActiveMic(val key: String, val kind: MicKind, val label: String)
+/** Where on the phone one of its own mics sits. */
+enum class MicPosition(val labelRes: Int) {
+    BOTTOM(R.string.mic_position_bottom),
+    TOP(R.string.mic_position_top),
+    BACK(R.string.mic_position_back),
+}
+
+/**
+ * The microphone a recording uses (or, while idle, will use): shown in the app and on the watch.
+ * [positions] says which of the phone's own mics Android is recording from; it's only known while
+ * recording, and stays empty for external mics or when the phone doesn't report positions.
+ */
+data class ActiveMic(
+    val key: String,
+    val kind: MicKind,
+    val label: String,
+    val positions: List<MicPosition> = emptyList(),
+)
 
 object RecordingSettings {
     fun format(context: Context): RecordingFormat =
@@ -237,6 +255,34 @@ object RecordingSettings {
     /** [AudioDeviceInfo.getAddress] only exists from Android 9; before that mics are told apart by type alone. */
     private fun addressOf(device: AudioDeviceInfo): String =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) device.address else ""
+
+    /**
+     * Which of the phone's own mics [active] (from MediaRecorder.getActiveMicrophones) are.
+     * Positions are in metres from the bottom-left corner of the screen, z pointing out of it, so a
+     * negative z is the back; top and bottom are relative to the phone's other front mics.
+     */
+    @RequiresApi(Build.VERSION_CODES.P)
+    fun builtInPositions(context: Context, active: List<MicrophoneInfo>): List<MicPosition> {
+        fun MicrophoneInfo.known() = type == AudioDeviceInfo.TYPE_BUILTIN_MIC &&
+            position != MicrophoneInfo.POSITION_UNKNOWN
+        val all = runCatching { context.getSystemService(AudioManager::class.java).microphones }
+            .getOrDefault(emptyList()).filter { it.known() && it.position.z >= BACK_Z }
+        val low = all.minOfOrNull { it.position.y } ?: 0f
+        val high = all.maxOfOrNull { it.position.y } ?: 0f
+        return active.filter { it.known() }.mapNotNull {
+            when {
+                it.position.z < BACK_Z -> MicPosition.BACK
+                high - low < MIN_MIC_SPREAD -> null // one front mic, or no usable layout
+                it.position.y >= (low + high) / 2 -> MicPosition.TOP
+                else -> MicPosition.BOTTOM
+            }
+        }.distinct().sorted()
+    }
+
+    // A mic this far behind the screen plane (metres) is on the back; front mics differing by less
+    // than MIN_MIC_SPREAD vertically can't be told apart as top and bottom.
+    private const val BACK_Z = -0.002f
+    private const val MIN_MIC_SPREAD = 0.02f
 
     private fun micLabel(context: Context, device: AudioDeviceInfo): String {
         val kind = context.getString(MicKind.of(device)?.labelRes ?: R.string.mic_usb)

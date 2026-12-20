@@ -185,6 +185,13 @@
     <string name="mic_bluetooth">Bluetooth</string>
     <!-- Shown under the recording status while an external microphone is (or will be) used, e.g. "External mic: USB (Blue Yeti)". -->
     <string name="mic_external_indicator">External mic: %1$s</string>
+    <!-- Same line for the phone's own mics; while recording it names which ones Android is using, e.g. "Phone mics · bottom + top". -->
+    <string name="mic_builtin_indicator">Phone mic</string>
+    <string name="mic_builtin_position_indicator">Phone mic · %1$s</string>
+    <string name="mic_builtin_positions_indicator">Phone mics · %1$s</string>
+    <string name="mic_position_bottom">bottom</string>
+    <string name="mic_position_top">top</string>
+    <string name="mic_position_back">back</string>
     <string name="speaker_channels_label">Label speakers by mic</string>
     <string name="speaker_channels_summary">For two-transmitter receivers such as the DJI Mic Mini in stereo (S) mode: records each transmitter on its own channel, and the transcript names whoever\'s mic is louder. Works with on-device Whisper and Gemini.</string>
     <string name="channel_name_1_hint">Transmitter 1 (left)</string>

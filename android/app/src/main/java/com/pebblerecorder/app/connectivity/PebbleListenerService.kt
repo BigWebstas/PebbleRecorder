@@ -334,9 +334,15 @@ class PebbleListenerService : BasePebbleListenerService() {
      * can differ from the one chosen (e.g. a Bluetooth link that didn't come up); while idle the
      * one a recording would use - and publishes it to the app and, on change, the watch.
      */
+    /** Adds which of the phone's own mics are recording, re-read each batch so a switch shows live. */
+    private fun withPositions(mic: ActiveMic): ActiveMic =
+        if (mic.kind != MicKind.BUILTIN || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) mic
+        else mic.copy(positions = RecordingSettings.builtInPositions(this, audio.activeMicrophones()))
+
     private suspend fun updateActiveMic(watch: WatchIdentifier?) {
         val mic = when {
             audio.isActive -> audio.routedDevice()?.let { RecordingSettings.activeMic(this, it) }
+                ?.let(::withPositions)
                 ?: RecordingStatus.mic.value
             micDirty -> RecordingSettings.expectedMic(this)
             else -> return
