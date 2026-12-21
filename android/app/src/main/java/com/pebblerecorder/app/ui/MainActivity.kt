@@ -55,6 +55,9 @@ import com.pebblerecorder.app.recording.RecordingRetention
 import com.pebblerecorder.app.recording.RecordingSettings
 import com.pebblerecorder.app.recording.QuietMode
 import com.pebblerecorder.app.recording.RecordingState
+import com.pebblerecorder.app.recording.ActiveMic
+import com.pebblerecorder.app.recording.MicKind
+import com.pebblerecorder.app.recording.MicPosition
 import com.pebblerecorder.app.recording.MicProblem
 import com.pebblerecorder.app.recording.RecordingStatus
 import com.pebblerecorder.app.recording.micSpectrum
@@ -264,8 +267,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // "External mic: USB (Blue Yeti)" whenever an external mic is recording, or would record.
+        // Which mic is recording, or would record: an icon for its kind (the DJI logo for a DJI
+        // receiver) plus its name, e.g. "Blue Yeti", or for the phone's own "Phone mic · bottom". Updates live as Android
+        // switches mics.
         val micIndicator = findViewById<TextView>(R.id.mic_indicator)
+        val micSeparator = findViewById<View>(R.id.mic_separator)
         lifecycleScope.launch {
             RecordingStatus.mic.collect {
                 // A mic was plugged in or out: offer it in (or drop it from) the settings list.
@@ -280,11 +286,15 @@ class MainActivity : AppCompatActivity() {
                 val text = when {
                     alert?.problem == MicProblem.DISCONNECTED -> getString(R.string.mic_lost_indicator, alert.label)
                     alert?.problem == MicProblem.SILENT -> getString(R.string.mic_silent_indicator, alert.label)
-                    mic != null && mic.kind.isExternal -> getString(R.string.mic_external_indicator, mic.label)
-                    else -> null
+                    mic == null -> null
+                    mic.dji -> getString(R.string.mic_dji_indicator) // the logo says "DJI"
+                    mic.kind.isExternal -> mic.label
+                    else -> builtInMicText(mic.positions)
                 }
                 micIndicator.visibility = if (text == null) View.GONE else View.VISIBLE
+                micSeparator.visibility = micIndicator.visibility
                 micIndicator.text = text
+                micIndicator.setCompoundDrawablesRelativeWithIntrinsicBounds(micIcon(mic), 0, 0, 0)
                 val color = if (alert != null) alertColor else normalColor
                 micIndicator.setTextColor(color)
                 TextViewCompat.setCompoundDrawableTintList(micIndicator, ColorStateList.valueOf(color))
@@ -591,7 +601,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Speaker-per-transmitter labels (with names for the two channels) and mic dropout warnings. */
-    private fun setUpMicExtras() {
+    private fun builtInMicText(positions: List<MicPosition>): String = when (positions.size) {
+        0 -> getString(R.string.mic_builtin_indicator)
+        1 -> getString(R.string.mic_builtin_position_indicator, getString(positions[0].labelRes))
+        else -> getString(
+            R.string.mic_builtin_positions_indicator,
+            positions.joinToString(" + ") { getString(it.labelRes) },
+        )
+    }
+
+    private fun micIcon(mic: ActiveMic?): Int = if (mic?.dji == true) R.drawable.ic_mic_dji else when (mic?.kind) {
+        MicKind.WIRED -> R.drawable.ic_mic_wired
+        MicKind.USB -> R.drawable.ic_mic_usb
+        MicKind.BLUETOOTH -> R.drawable.ic_mic_bluetooth
+        MicKind.BUILTIN -> R.drawable.ic_mic_phone
+        null -> R.drawable.ic_mic
+    }
+
+        private fun setUpMicExtras() {
         val namesBox = findViewById<View>(R.id.channel_names_box)
         findViewById<MaterialSwitch>(R.id.speaker_channels_switch).apply {
             isChecked = RecordingSettings.speakerChannels(this@MainActivity)

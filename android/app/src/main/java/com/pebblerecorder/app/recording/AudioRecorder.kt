@@ -3,10 +3,12 @@ package com.pebblerecorder.app.recording
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.MediaRecorder
+import android.media.MicrophoneInfo
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.RequiresApi
 
 /**
  * One MediaRecorder session writing into a [RecordingTarget]'s private file. Not thread-safe by
@@ -127,6 +129,11 @@ class AudioRecorder(private val context: Context) {
     /** The input Android actually routed the recording to, which can differ from the one asked for. */
     fun routedDevice(): AudioDeviceInfo? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { recorder?.routedDevice }.getOrNull() else null
+
+    /** The phone mics Android is recording from right now (empty if unknown or not recording). */
+    @RequiresApi(Build.VERSION_CODES.P)
+    fun activeMicrophones(): List<MicrophoneInfo> =
+        runCatching { recorder?.activeMicrophones }.getOrNull().orEmpty()
 
     private fun newMediaRecorder(): MediaRecorder =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
