@@ -60,6 +60,7 @@ private const val MENU_RENAME = 100
 private const val MENU_DELETE = 101
 private const val MENU_TAGS = 102
 private const val MENU_CANCEL = 103
+private const val MENU_RE_EXPORT = 104
 // Menu order values must fit in 16 bits; this is above every other item so Delete is always last.
 private const val MENU_DELETE_ORDER = 1000
 
@@ -260,7 +261,8 @@ class RecordingsList(
         }
 
         val play = view.findViewById<ImageButton>(R.id.play_button)
-        play.visibility = if (entry.audioUri == null) View.INVISIBLE else View.VISIBLE
+        play.visibility =
+            if (entry.audioUri == null && !RecordingBackup.hasAudio(activity, entry.name)) View.INVISIBLE else View.VISIBLE
         play.setImageResource(if (playing == entry.name) R.drawable.ic_pause else R.drawable.ic_play)
         play.setOnClickListener { togglePlayback(entry) }
 
@@ -382,6 +384,9 @@ class RecordingsList(
             menu.menu.add(0, MENU_RENAME, MENU_RENAME, R.string.menu_rename_speakers)
         }
         menu.menu.add(0, MENU_TAGS, MENU_TAGS, R.string.menu_edit_tags)
+        if (RecordingBackup.hasAudio(activity, entry.name)) {
+            menu.menu.add(0, MENU_RE_EXPORT, MENU_RE_EXPORT, R.string.menu_re_export)
+        }
         // Last, whatever else the menu holds: the destructive item stays at the bottom.
         menu.menu.add(0, MENU_DELETE, MENU_DELETE_ORDER, R.string.menu_delete)
         menu.setOnMenuItemClickListener { item ->
@@ -389,6 +394,7 @@ class RecordingsList(
                 MENU_RENAME -> renameSpeakers(entry)
                 MENU_CANCEL -> PebbleListenerService.cancelTranscription(activity, entry.name)
                 MENU_TAGS -> editTags(entry)
+                MENU_RE_EXPORT -> PebbleListenerService.reExport(activity, entry.name)
                 MENU_DELETE -> confirmDelete(entry)
                 else -> PebbleListenerService.retryTranscription(activity, entry.name, engines[item.itemId])
             }
@@ -554,7 +560,9 @@ class RecordingsList(
         val wasPlaying = playing == entry.name
         stopPlayback()
         if (wasPlaying) return render()
-        val uri = entry.audioUri?.let(Uri::parse) ?: return
+        // The private backup first: a sync tool may have taken the file out of the folder.
+        val backup = RecordingBackup.audio(activity, entry.name)
+        val uri = if (backup.length() > 0L) Uri.fromFile(backup) else entry.audioUri?.let(Uri::parse) ?: return
         try {
             player = MediaPlayer().apply {
                 setDataSource(activity, uri)
