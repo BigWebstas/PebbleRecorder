@@ -82,6 +82,7 @@ private const val ACTION_RETRY_TRANSCRIPTION = "com.pebblerecorder.app.action.RE
 private const val ACTION_CANCEL_TRANSCRIPTION = "com.pebblerecorder.app.action.CANCEL_TRANSCRIPTION"
 private const val ACTION_AUTO_TAG = "com.pebblerecorder.app.action.AUTO_TAG"
 private const val ACTION_RETRY_SUMMARY = "com.pebblerecorder.app.action.RETRY_SUMMARY"
+private const val ACTION_RE_EXPORT = "com.pebblerecorder.app.action.RE_EXPORT"
 private const val EXTRA_RECORDING_NAME = "recording_name"
 private const val EXTRA_ENGINE = "engine"
 
@@ -156,6 +157,16 @@ class PebbleListenerService : BasePebbleListenerService() {
                 context,
                 Intent(context, PebbleListenerService::class.java)
                     .setAction(ACTION_RETRY_SUMMARY)
+                    .putExtra(EXTRA_RECORDING_NAME, name),
+            )
+        }
+
+        /** Copies [name] and its transcript back into the recording folder from the private backup. */
+        fun reExport(context: Context, name: String) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, PebbleListenerService::class.java)
+                    .setAction(ACTION_RE_EXPORT)
                     .putExtra(EXTRA_RECORDING_NAME, name),
             )
         }
@@ -259,6 +270,9 @@ class PebbleListenerService : BasePebbleListenerService() {
         }
         if (intent?.action == ACTION_RETRY_SUMMARY) {
             intent.getStringExtra(EXTRA_RECORDING_NAME)?.let { transcription.retrySummary(it) }
+        }
+        if (intent?.action == ACTION_RE_EXPORT) {
+            intent.getStringExtra(EXTRA_RECORDING_NAME)?.let { transcription.reExport(it) }
         }
         return START_STICKY
     }
