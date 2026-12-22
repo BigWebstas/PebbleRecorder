@@ -384,7 +384,7 @@ class RecordingsList(
             menu.menu.add(0, MENU_RENAME, MENU_RENAME, R.string.menu_rename_speakers)
         }
         menu.menu.add(0, MENU_TAGS, MENU_TAGS, R.string.menu_edit_tags)
-        if (RecordingBackup.hasAudio(activity, entry.name)) {
+        if (entry.audioUri != null || RecordingBackup.hasAudio(activity, entry.name)) {
             menu.menu.add(0, MENU_RE_EXPORT, MENU_RE_EXPORT, R.string.menu_re_export)
         }
         // Last, whatever else the menu holds: the destructive item stays at the bottom.
