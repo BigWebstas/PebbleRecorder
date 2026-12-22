@@ -21,7 +21,7 @@ import com.pebblerecorder.app.R
 import com.pebblerecorder.app.recording.MAX_TEXT
 import com.pebblerecorder.app.recording.RecordingBackup
 import com.pebblerecorder.app.recording.RecordingEntry
-import com.pebblerecorder.app.recording.RecordingFormat
+import com.pebblerecorder.app.recording.RecordingExport
 import com.pebblerecorder.app.recording.RecordingLog
 import com.pebblerecorder.app.recording.RecordingQuality
 import com.pebblerecorder.app.recording.RecordingSettings
@@ -324,42 +324,20 @@ class TranscriptionPipeline(private val context: Context, private val scope: Cor
         }
     }
 
-    /**
-     * Puts the recording [name] and its transcript back into the recording folder from the private
-     * backup, e.g. after a sync tool took them away or the copy failed. A file still at its
-     * delivered location is left alone, so this never makes a "name (1)" duplicate of it.
-     */
+    /** Puts the recording [name] and its transcript back into the recording folder; see [RecordingExport.reexport]. */
     fun reExport(name: String) {
         val entry = RecordingLog.entries.value.firstOrNull { it.name == name } ?: return
         scope.launch(Dispatchers.IO) {
-            val audio = RecordingBackup.audio(context, name)
-            if (audio.length() == 0L) return@launch toast(context.getString(R.string.re_export_no_backup_toast))
-            val target = createRecordingTarget(context, name)
-                ?: return@launch toast(context.getString(R.string.re_export_failed_toast))
-            fun stillThere(uri: String?) = uri != null && runCatching {
-                context.contentResolver.openAssetFileDescriptor(Uri.parse(uri), "r")?.use { it.length != 0L } == true
-            }.getOrDefault(false)
-
-            var audioUri = entry.audioUri
-            var transcriptUri = entry.transcriptUri
-            var copied = 0
-            var failed = false
-            if (!stillThere(audioUri)) {
-                val uri = target.copyToDestination(context, audio, name, RecordingFormat.mimeTypeOf(name))
-                if (uri != null) { audioUri = uri.toString(); copied++ } else failed = true
-            }
-            val transcript = RecordingBackup.transcript(context, name)
-            if (transcript.length() > 0L && !stillThere(transcriptUri)) {
-                val uri = target.copyToDestination(context, transcript, transcript.name, "text/markdown")
-                if (uri != null) { transcriptUri = uri.toString(); copied++ } else failed = true
-            }
-            RecordingLog.update(context, name) { it.copy(audioUri = audioUri, transcriptUri = transcriptUri) }
+            val r = RecordingExport.reexport(context, entry)
             toast(
-                when {
-                    failed -> context.getString(R.string.re_export_failed_toast)
-                    copied == 0 -> context.getString(R.string.re_export_already_there_toast)
-                    else -> context.getString(R.string.re_export_done_toast)
-                },
+                context.getString(
+                    when {
+                        r.failed > 0 -> R.string.re_export_failed_toast
+                        r.exported > 0 -> R.string.re_export_done_toast
+                        r.skipped > 0 -> R.string.re_export_no_backup_toast
+                        else -> R.string.re_export_already_there_toast
+                    },
+                ),
             )
         }
     }

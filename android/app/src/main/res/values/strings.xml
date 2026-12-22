@@ -139,7 +139,7 @@
     <string name="re_export_done_toast">Saved to the recording folder</string>
     <string name="re_export_already_there_toast">Already in the recording folder</string>
     <string name="re_export_failed_toast">Couldn\'t save to the recording folder</string>
-    <string name="re_export_no_backup_toast">No copy of this recording is kept in the app</string>
+    <string name="re_export_no_backup_toast">This recording\'s audio is gone from the app and the folder</string>
     <string name="edit_tags_title">Tags (long-press to delete)</string>
     <string name="delete_tag_confirm">Remove the tag \"%1$s\" from every recording?</string>
     <string name="new_tag_button">New tag…</string>
