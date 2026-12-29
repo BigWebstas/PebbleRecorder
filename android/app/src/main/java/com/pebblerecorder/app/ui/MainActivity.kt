@@ -24,6 +24,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.text.format.DateFormat
 import android.text.format.Formatter
 import android.view.View
 import android.widget.Button
@@ -46,8 +47,14 @@ import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.pebblerecorder.app.R
 import com.pebblerecorder.app.connectivity.AvailableUpdate
 import com.pebblerecorder.app.connectivity.PebbleListenerService
+import com.pebblerecorder.app.connectivity.WatchConnectionSnapshot
+import com.pebblerecorder.app.connectivity.WatchConnectionStatus
+import com.pebblerecorder.app.connectivity.WatchIssue
 import com.pebblerecorder.app.connectivity.WatchProtocol
+import com.pebblerecorder.app.connectivity.WatchSendError
 import com.pebblerecorder.app.connectivity.UpdateChecker
+import com.pebblerecorder.app.connectivity.diagnoseWatchConnection
+import io.rebble.pebblekit2.client.DefaultPebbleAndroidAppPicker
 import com.pebblerecorder.app.recording.RecordingExport
 import com.pebblerecorder.app.recording.RecordingFormat
 import com.pebblerecorder.app.recording.RecordingQuality
@@ -79,6 +86,7 @@ import com.pebblerecorder.app.settings.WebhookPrefs
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -106,6 +114,9 @@ class MainActivity : AppCompatActivity() {
     private var spectrogramJob: Job? = null
     private var downloadJob: Job? = null
     private var refreshWhisper: () -> Unit = {}
+    private var eligibleCompanionApps: List<String> = emptyList()
+    private var selectedCompanionApp: String? = null
+    private var companionAppsLoaded = false
 
     private val pickFolder = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
@@ -366,6 +377,10 @@ class MainActivity : AppCompatActivity() {
         // arrives, since Android forbids starting a *new* mic-type foreground service from the
         // background. See PebbleListenerService's class doc for the full explanation.
         ContextCompat.startForegroundService(this, Intent(this, PebbleListenerService::class.java))
+
+        lifecycleScope.launch {
+            WatchConnectionStatus.snapshot.collect { renderWatchDiagnostics(it) }
+        }
 
         showTranscriptionErrorIfPresent(intent)
     }
@@ -943,6 +958,125 @@ class MainActivity : AppCompatActivity() {
         }
         val free = Formatter.formatShortFileSize(this, StatFs(Environment.getExternalStorageDirectory().path).availableBytes)
         findViewById<TextView>(R.id.storage_text).text = getString(R.string.storage_line, folderName, free)
+        refreshWatchCompanionApps()
+    }
+
+    private fun refreshWatchCompanionApps() {
+        lifecycleScope.launch {
+            val (apps, selected) = withContext(Dispatchers.IO) {
+                runCatching {
+                    val picker = DefaultPebbleAndroidAppPicker.getInstance(this@MainActivity)
+                    picker.getAllEligibleApps() to picker.getCurrentlySelectedApp()
+                }.getOrDefault(emptyList<String>() to null)
+            }
+            eligibleCompanionApps = apps
+            selectedCompanionApp = selected
+            companionAppsLoaded = true
+
+            val companionLayout = findViewById<View>(R.id.watch_companion_layout)
+            if (apps.size > 1) {
+                val labels = companionAppLabels(apps)
+                val selectedIndex = apps.indexOf(selected).coerceAtLeast(0)
+                companionLayout.visibility = View.VISIBLE
+                setUpDropdown(R.id.watch_companion_dropdown, labels, selectedIndex) { index ->
+                    val chosen = apps[index]
+                    if (chosen == selectedCompanionApp) return@setUpDropdown
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                DefaultPebbleAndroidAppPicker.getInstance(this@MainActivity).selectApp(chosen)
+                            }
+                        }
+                        selectedCompanionApp = chosen
+                        PebbleListenerService.refreshCompanionConnection(this@MainActivity)
+                        renderWatchDiagnostics(WatchConnectionStatus.snapshot.value)
+                    }
+                }
+            } else {
+                companionLayout.visibility = View.GONE
+            }
+            renderWatchDiagnostics(WatchConnectionStatus.snapshot.value)
+        }
+    }
+
+    private fun companionAppLabels(packages: List<String>): List<String> {
+        val raw = packages.map { companionAppLabel(it) }
+        val counts = raw.groupingBy { it }.eachCount()
+        return packages.zip(raw) { pkg, label -> if ((counts[label] ?: 0) > 1) "$label ($pkg)" else label }
+    }
+
+    private fun companionAppLabel(pkg: String): String = runCatching {
+        val info = packageManager.getApplicationInfo(pkg, 0)
+        packageManager.getApplicationLabel(info).toString()
+    }.getOrDefault(pkg)
+
+    private fun openCompanionApp() {
+        val intent = selectedCompanionApp?.let { packageManager.getLaunchIntentForPackage(it) } ?: return
+        runCatching { startActivity(intent) }
+    }
+
+    private fun sendErrorMessage(error: WatchSendError): String = getString(
+        when (error) {
+            WatchSendError.NO_PERMISSIONS -> R.string.watch_diag_permission_denied
+            WatchSendError.WATCH_NOT_CONNECTED -> R.string.watch_diag_watch_not_connected
+            WatchSendError.TIMEOUT -> R.string.watch_diag_timeout
+            WatchSendError.WATCH_REJECTED -> R.string.watch_diag_rejected
+            WatchSendError.NO_COMPANION_APP -> R.string.watch_diag_companion_unreachable
+            WatchSendError.UNKNOWN -> R.string.watch_diag_unknown
+        },
+    )
+
+    private fun renderWatchDiagnostics(snapshot: WatchConnectionSnapshot) {
+        val detail = findViewById<TextView>(R.id.watch_status_detail)
+        val companionText = selectedCompanionApp?.let(::companionAppLabel) ?: getString(R.string.watch_status_none)
+        val listenerText = getString(if (snapshot.serviceRunning) R.string.watch_status_running else R.string.watch_status_stopped)
+        val contactText = when {
+            snapshot.lastSendError != null -> sendErrorMessage(snapshot.lastSendError)
+            snapshot.activeWatch != null -> getString(R.string.watch_status_active)
+            snapshot.lastContactMs != null -> getString(
+                R.string.watch_status_last_contact,
+                DateFormat.getTimeFormat(this).format(Date(snapshot.lastContactMs)),
+            )
+            else -> getString(R.string.watch_status_no_contact)
+        }
+        detail.text = getString(R.string.watch_status_detail, companionText, listenerText, contactText)
+
+        val banner = findViewById<TextView>(R.id.watch_diagnostic_text)
+        if (!companionAppsLoaded) {
+            banner.visibility = View.GONE
+            return
+        }
+        val issue = diagnoseWatchConnection(snapshot, eligibleCompanionApps.size, isBatteryUnrestricted())
+        if (issue == null) {
+            banner.visibility = View.GONE
+            banner.setOnClickListener(null)
+            return
+        }
+        banner.visibility = View.VISIBLE
+        when (issue) {
+            WatchIssue.NO_COMPANION_APP -> {
+                banner.setText(R.string.watch_diag_no_companion)
+                banner.setOnClickListener(null)
+            }
+            WatchIssue.PERMISSION_DENIED -> {
+                banner.setText(R.string.watch_diag_permission_denied)
+                banner.setOnClickListener { openCompanionApp() }
+            }
+            WatchIssue.BATTERY_RESTRICTED -> {
+                banner.setText(R.string.watch_diag_battery_restricted)
+                banner.setOnClickListener { openBatterySettings() }
+            }
+            WatchIssue.SEND_FAILED -> {
+                banner.text = snapshot.lastSendError?.let(::sendErrorMessage) ?: getString(R.string.watch_diag_unknown)
+                banner.setOnClickListener { openCompanionApp() }
+            }
+            WatchIssue.SERVICE_STOPPED -> {
+                banner.setText(R.string.watch_diag_service_stopped)
+                banner.setOnClickListener {
+                    ContextCompat.startForegroundService(this, Intent(this, PebbleListenerService::class.java))
+                }
+            }
+        }
     }
 
     /** An assist chip that reads green-ish when [ok] and error-red when something needs fixing; tapping fixes it. */
