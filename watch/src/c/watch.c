@@ -8,11 +8,12 @@
 // rather than a swipe/drag. Anything past this is ignored.
 #define TOUCH_TAP_SLOP_PX 24
 
-// How long to wait after launch (or reconnect) for the phone to push a STATUS reply before
-// flagging it as unresponsive. The phone side replies as soon as the watchapp opens (see
-// PebbleListenerService.onAppOpened), so this only fires when something's actually wrong -
-// the service isn't running/bound, or the companion app rejected the message.
-#define PHONE_CHECK_TIMEOUT_MS 3000
+// On launch (or reconnect), wait briefly for the phone's onAppOpened push; if nothing arrives
+// (e.g. cold start or a missed open event), actively ask for status with COMMAND_STATUS up to
+// PHONE_CHECK_MAX_PROBES times before flagging the phone as unresponsive.
+#define PHONE_CHECK_PROBE_DELAY_MS 2500
+#define PHONE_CHECK_RETRY_MS 3000
+#define PHONE_CHECK_MAX_PROBES 2
 
 // How long the "Connected" success banner stays up before auto-hiding.
 #define CONNECTED_BANNER_MS 1500
@@ -24,6 +25,7 @@ typedef enum {
   COMMAND_PAUSE = 2,
   COMMAND_RESUME = 3,
   COMMAND_BOOKMARK = 4,
+  COMMAND_STATUS = 5,
 } Command;
 
 // Values received phone -> watch via MESSAGE_KEY_NOTICE.
@@ -118,6 +120,8 @@ static AppTimer *s_phone_check_timer;
 static AppTimer *s_banner_hide_timer;
 static bool s_got_phone_reply;
 static bool s_phone_check_pending; // true from launch/reconnect until a reply arrives or it times out
+static int s_phone_check_probes_sent;
+static bool s_phone_check_probe_in_flight;
 
 // Draws a mic icon by default, swapping to a record (filled circle) icon while actively
 // recording, a stop (filled square) icon while idle (ready to start), and a pause (two bars)
@@ -479,31 +483,55 @@ static void prv_show_notice(Notice notice) {
 
 static void prv_cancel_phone_check(void) {
   s_phone_check_pending = false;
+  s_phone_check_probes_sent = 0;
+  s_phone_check_probe_in_flight = false;
   if (s_phone_check_timer) {
     app_timer_cancel(s_phone_check_timer);
     s_phone_check_timer = NULL;
   }
 }
 
-static void prv_phone_check_timeout(void *data) {
-  s_phone_check_timer = NULL;
-  s_phone_check_pending = false;
-  if (!s_got_phone_reply) {
-    prv_show_error_banner("Phone app not responding");
+static void prv_send_status_probe(void) {
+  DictionaryIterator *iter;
+  if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
+    return;
+  }
+  int32_t command_value = COMMAND_STATUS;
+  dict_write_int(iter, MESSAGE_KEY_COMMAND, &command_value, sizeof(command_value), true);
+  if (app_message_outbox_send() == APP_MSG_OK) {
+    s_phone_check_probe_in_flight = true;
   }
 }
 
+static void prv_phone_check_timeout(void *data) {
+  s_phone_check_timer = NULL;
+  if (s_got_phone_reply) {
+    s_phone_check_pending = false;
+    return;
+  }
+  if (s_phone_check_probes_sent < PHONE_CHECK_MAX_PROBES) {
+    s_phone_check_probes_sent++;
+    prv_send_status_probe();
+    s_phone_check_timer = app_timer_register(PHONE_CHECK_RETRY_MS, prv_phone_check_timeout, NULL);
+    return;
+  }
+  s_phone_check_pending = false;
+  s_phone_check_probe_in_flight = false;
+  prv_show_error_banner("Phone app not responding");
+}
+
 // Called on launch (and on bluetooth reconnect) to flag a phone that's connected over bluetooth
-// but whose companion/Android app never replies - e.g. the service isn't running or the
-// companion app rejected the message. A healthy phone replies almost immediately (see
-// PebbleListenerService.onAppOpened), so this timeout only trips when something's wrong.
+// but whose companion/Android app never replies. Waits briefly for onAppOpened first, then
+// probes with COMMAND_STATUS in case the open event was missed or the phone app cold-started.
 static void prv_start_phone_check(void) {
   s_got_phone_reply = false;
   s_phone_check_pending = true;
+  s_phone_check_probes_sent = 0;
+  s_phone_check_probe_in_flight = false;
   if (s_phone_check_timer) {
     app_timer_cancel(s_phone_check_timer);
   }
-  s_phone_check_timer = app_timer_register(PHONE_CHECK_TIMEOUT_MS, prv_phone_check_timeout, NULL);
+  s_phone_check_timer = app_timer_register(PHONE_CHECK_PROBE_DELAY_MS, prv_phone_check_timeout, NULL);
 }
 
 static AppState prv_pending_state_for_command(Command command) {
@@ -519,6 +547,9 @@ static AppState prv_pending_state_for_command(Command command) {
 static void prv_send_command(Command command) {
   DictionaryIterator *iter;
   AppMessageResult result = app_message_outbox_begin(&iter);
+  if (result == APP_MSG_BUSY) {
+    return;
+  }
   if (result != APP_MSG_OK) {
     prv_set_state(APP_STATE_NO_PHONE);
     return;
@@ -532,6 +563,7 @@ static void prv_send_command(Command command) {
     return;
   }
 
+  s_phone_check_probe_in_flight = false;
   prv_set_state(prv_pending_state_for_command(command));
 }
 
@@ -712,10 +744,16 @@ static void prv_inbox_received_handler(DictionaryIterator *iterator, void *conte
 
   Status status = (Status)status_tuple->value->int32;
 
+  bool was_probe_reply = s_phone_check_pending && s_phone_check_probes_sent > 0;
   s_got_phone_reply = true;
   bool was_pending = s_phone_check_pending;
   bool already_recording = (s_state == APP_STATE_RECORDING && status == STATUS_RECORDING);
   prv_cancel_phone_check();
+  // Older phone apps (before COMMAND_STATUS) return STATUS_ERROR for an unknown command;
+  // when no user command is pending, that still proves the phone app answered.
+  if (was_probe_reply && status == STATUS_ERROR && s_state == APP_STATE_IDLE) {
+    status = STATUS_IDLE;
+  }
   if (was_pending && status != STATUS_ERROR) {
     prv_show_connected_banner();
   } else if (!already_recording) {
@@ -745,7 +783,20 @@ static void prv_inbox_received_handler(DictionaryIterator *iterator, void *conte
   }
 }
 
+static void prv_outbox_sent_handler(DictionaryIterator *iterator, void *context) {
+  s_phone_check_probe_in_flight = false;
+}
+
 static void prv_outbox_failed_handler(DictionaryIterator *iterator, AppMessageResult reason, void *context) {
+  if (s_phone_check_probe_in_flight) {
+    s_phone_check_probe_in_flight = false;
+    // A background status probe failing while Bluetooth is connected means the companion/phone
+    // side didn't accept it - keep waiting so the check retries or reports "Phone app not
+    // responding" instead of falsely switching to "No Phone".
+    if (connection_service_peek_pebble_app_connection()) {
+      return;
+    }
+  }
   prv_cancel_phone_check();
   prv_hide_banner();
   prv_set_state(APP_STATE_NO_PHONE);
@@ -921,6 +972,7 @@ static void prv_window_unload(Window *window) {
 
 static void prv_init(void) {
   app_message_register_inbox_received(prv_inbox_received_handler);
+  app_message_register_outbox_sent(prv_outbox_sent_handler);
   app_message_register_outbox_failed(prv_outbox_failed_handler);
   app_message_open(app_message_inbox_size_maximum(), app_message_outbox_size_maximum());
 

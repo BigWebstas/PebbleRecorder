@@ -83,6 +83,7 @@ private const val ACTION_CANCEL_TRANSCRIPTION = "com.pebblerecorder.app.action.C
 private const val ACTION_AUTO_TAG = "com.pebblerecorder.app.action.AUTO_TAG"
 private const val ACTION_RETRY_SUMMARY = "com.pebblerecorder.app.action.RETRY_SUMMARY"
 private const val ACTION_RE_EXPORT = "com.pebblerecorder.app.action.RE_EXPORT"
+private const val ACTION_REFRESH_SENDER = "com.pebblerecorder.app.action.REFRESH_SENDER"
 private const val EXTRA_RECORDING_NAME = "recording_name"
 private const val EXTRA_ENGINE = "engine"
 
@@ -171,6 +172,14 @@ class PebbleListenerService : BasePebbleListenerService() {
             )
         }
 
+        /** Rebinds [DefaultPebbleSender] after the user picks a different Pebble companion app. */
+        fun refreshCompanionConnection(context: Context) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, PebbleListenerService::class.java).setAction(ACTION_REFRESH_SENDER),
+            )
+        }
+
         /** For notification actions and widget buttons that run a COMMAND_* without opening the app. */
         fun commandPendingIntent(context: Context, command: Int): PendingIntent =
             PendingIntent.getForegroundService(
@@ -186,7 +195,7 @@ class PebbleListenerService : BasePebbleListenerService() {
                 .putExtra(EXTRA_COMMAND, command)
     }
 
-    private lateinit var sender: DefaultPebbleSender
+    @Volatile private lateinit var sender: DefaultPebbleSender
     private lateinit var audio: AudioRecorder
     private lateinit var location: RecordingLocation
     private lateinit var levelMonitor: LevelMonitor
@@ -226,12 +235,12 @@ class PebbleListenerService : BasePebbleListenerService() {
 
     override fun onCreate() {
         super.onCreate()
+        WatchConnectionStatus.setServiceRunning(true)
         sender = DefaultPebbleSender(this)
         audio = AudioRecorder(this)
         location = RecordingLocation(this)
         levelMonitor = LevelMonitor(this)
         quietMode = QuietMode(this)
-        quietMode.exit() // a previous process may have died mid-recording with Do Not Disturb on
         transcription = TranscriptionPipeline(this, coroutineScope)
         transcription.onFinished = { succeeded ->
             activeWatch?.let {
@@ -239,13 +248,23 @@ class PebbleListenerService : BasePebbleListenerService() {
             }
         }
         createNotificationChannel()
-        coroutineScope.launch(Dispatchers.IO) { recoverOrphanedRecordings(this@PebbleListenerService) { transcription.finish(it, null, quality = null) } }
         getSystemService(AudioManager::class.java).registerAudioDeviceCallback(audioDeviceCallback, null)
         RecordingSettings.registerListener(this, recordingPrefsListener)
-        startLevelStream()
-        startRetentionLoop()
-        syncWebhookServer()
         WebhookPrefs.registerListener(this, webhookPrefsListener)
+        startLevelStream()
+        // Run heavier startup tasks off the main thread so a cold-started service replies to
+        // onAppOpened / COMMAND_STATUS immediately instead of stalling behind disk or socket I/O.
+        coroutineScope.launch(Dispatchers.IO) {
+            exitStaleQuietMode() // a previous process may have died mid-recording with Do Not Disturb on
+            syncWebhookServer()
+            recoverOrphanedRecordings(this@PebbleListenerService) { transcription.finish(it, null, quality = null) }
+            startRetentionLoop()
+        }
+    }
+
+    @Synchronized
+    private fun exitStaleQuietMode() {
+        if (!audio.isActive) quietMode.exit()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -274,6 +293,12 @@ class PebbleListenerService : BasePebbleListenerService() {
         if (intent?.action == ACTION_RE_EXPORT) {
             intent.getStringExtra(EXTRA_RECORDING_NAME)?.let { transcription.reExport(it) }
         }
+        if (intent?.action == ACTION_REFRESH_SENDER) {
+            runCatching { sender.close() }
+            sender = DefaultPebbleSender(this)
+            WatchConnectionStatus.clearSendError()
+            activeWatch?.let { replyToWatch(currentStatus(), it) }
+        }
         return START_STICKY
     }
 
@@ -293,6 +318,7 @@ class PebbleListenerService : BasePebbleListenerService() {
         }
 
         Log.d(TAG, "Received command=$command from watch=$watch")
+        WatchConnectionStatus.onWatchMessage(watch.value)
         activeWatch = watch
 
         replyToWatch(runCommand(command), watch)
@@ -307,11 +333,12 @@ class PebbleListenerService : BasePebbleListenerService() {
         WatchProtocol.COMMAND_PAUSE -> pauseRecording()
         WatchProtocol.COMMAND_RESUME -> resumeRecording()
         WatchProtocol.COMMAND_BOOKMARK -> bookmark()
+        WatchProtocol.COMMAND_STATUS -> currentStatus()
         else -> WatchProtocol.STATUS_ERROR
     }
 
     private fun replyToWatch(status: Int, watch: WatchIdentifier) {
-        coroutineScope.launch {
+        coroutineScope.launch(Dispatchers.IO) {
             val message = mutableMapOf<UInt, PebbleDictionaryItem>(
                 WatchProtocol.KEY_STATUS to PebbleDictionaryItem.Int32(status),
                 WatchProtocol.KEY_TOUCH_ENABLED to
@@ -321,23 +348,35 @@ class PebbleListenerService : BasePebbleListenerService() {
                 message[WatchProtocol.KEY_ELAPSED] = PebbleDictionaryItem.Int32(audio.elapsedSeconds())
             }
             RecordingStatus.mic.value?.let { message[WatchProtocol.KEY_MIC] = PebbleDictionaryItem.Int32(watchMicValue(it)) }
-            val result = sender.sendDataToPebble(
-                WatchProtocol.APP_UUID,
-                message,
-                watches = listOf(watch),
-            )
-            Log.d(TAG, "Sent status=$status to watch=$watch, result=$result")
+            try {
+                val result = sender.sendDataToPebble(
+                    WatchProtocol.APP_UUID,
+                    message,
+                    watches = listOf(watch),
+                )
+                val error = WatchConnectionStatus.onSendResult(result)
+                if (error != null) {
+                    Log.w(TAG, "Failed sending status=$status to watch=$watch ($error): result=$result")
+                } else {
+                    Log.d(TAG, "Sent status=$status to watch=$watch, result=$result")
+                }
+            } catch (e: Exception) {
+                WatchConnectionStatus.onSendException()
+                Log.w(TAG, "Exception sending status=$status to watch=$watch", e)
+            }
         }
     }
 
     /** Flashes a NOTICE_* on the watch (if it's showing our app), e.g. so it buzzes when a transcription finishes. */
     private fun sendNotice(watch: WatchIdentifier, notice: Int) {
-        coroutineScope.launch {
-            sender.sendDataToPebble(
-                WatchProtocol.APP_UUID,
-                mapOf(WatchProtocol.KEY_NOTICE to PebbleDictionaryItem.Int32(notice)),
-                watches = listOf(watch),
-            )
+        coroutineScope.launch(Dispatchers.IO) {
+            runCatching {
+                sender.sendDataToPebble(
+                    WatchProtocol.APP_UUID,
+                    mapOf(WatchProtocol.KEY_NOTICE to PebbleDictionaryItem.Int32(notice)),
+                    watches = listOf(watch),
+                )
+            }
         }
     }
 
@@ -366,11 +405,13 @@ class PebbleListenerService : BasePebbleListenerService() {
         RecordingStatus.updateMic(mic)
         Log.d(TAG, "Mic in use: $mic")
         if (watch == null || mic == null) return
-        sender.sendDataToPebble(
-            WatchProtocol.APP_UUID,
-            mapOf(WatchProtocol.KEY_MIC to PebbleDictionaryItem.Int32(watchMicValue(mic))),
-            watches = listOf(watch),
-        )
+        runCatching {
+            sender.sendDataToPebble(
+                WatchProtocol.APP_UUID,
+                mapOf(WatchProtocol.KEY_MIC to PebbleDictionaryItem.Int32(watchMicValue(mic))),
+                watches = listOf(watch),
+            )
+        }
     }
 
     /**
@@ -648,14 +689,16 @@ class PebbleListenerService : BasePebbleListenerService() {
                 else if (audio.isActive) autoStop.reset() // paused
                 if (watch == null || !batchHeard) continue
                 // LEVEL (the batch peak) keeps watch apps from before LEVELS working.
-                sender.sendDataToPebble(
-                    WatchProtocol.APP_UUID,
-                    mapOf(
-                        WatchProtocol.KEY_LEVEL to PebbleDictionaryItem.Int32(WatchLevels.toLevel(peak)),
-                        WatchProtocol.KEY_LEVELS to PebbleDictionaryItem.Bytes(WatchLevels.toBytes(batch)),
-                    ),
-                    watches = listOfNotNull(watch),
-                )
+                runCatching {
+                    sender.sendDataToPebble(
+                        WatchProtocol.APP_UUID,
+                        mapOf(
+                            WatchProtocol.KEY_LEVEL to PebbleDictionaryItem.Int32(WatchLevels.toLevel(peak)),
+                            WatchProtocol.KEY_LEVELS to PebbleDictionaryItem.Bytes(WatchLevels.toBytes(batch)),
+                        ),
+                        watches = listOfNotNull(watch),
+                    )
+                }
             }
         }
     }
@@ -821,6 +864,7 @@ class PebbleListenerService : BasePebbleListenerService() {
             // Push current status as soon as the watchapp opens, so the watch can flag a stuck/
             // unresponsive phone side immediately instead of waiting for the user to press a
             // button and get a silent failure.
+            WatchConnectionStatus.onWatchOpened(watch.value)
             activeWatch = watch
             replyToWatch(currentStatus(), watch)
         }
@@ -828,6 +872,7 @@ class PebbleListenerService : BasePebbleListenerService() {
 
     override fun onAppClosed(watchappUUID: UUID, watch: WatchIdentifier) {
         Log.d(TAG, "Watch app $watchappUUID closed on $watch")
+        WatchConnectionStatus.onWatchClosed(watch.value)
         if (activeWatch == watch) activeWatch = null
     }
 
@@ -897,6 +942,7 @@ class PebbleListenerService : BasePebbleListenerService() {
     }
 
     override fun onDestroy() {
+        WatchConnectionStatus.setServiceRunning(false)
         WebhookPrefs.unregisterListener(this, webhookPrefsListener)
         RecordingSettings.unregisterListener(this, recordingPrefsListener)
         getSystemService(AudioManager::class.java).unregisterAudioDeviceCallback(audioDeviceCallback)

@@ -42,6 +42,9 @@ object WatchProtocol {
     /** Drops a bookmark at the current point of the running recording. */
     const val COMMAND_BOOKMARK = 4
 
+    /** Queries the current recording state without changing it (watch startup/reconnect probe). */
+    const val COMMAND_STATUS = 5
+
     const val NOTICE_TRANSCRIBED = 1
     const val NOTICE_TRANSCRIPTION_FAILED = 2
 
