@@ -19,6 +19,9 @@ set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 #     GGML_COMMIT; an abbreviated hash is only as long as the local object count needs, and the
 #     result differs between checkouts. Pointing GIT_EXE at a git that doesn't exist makes
 #     ggml's find_program a no-op and its commit fall back to "unknown".
+#  3. The linker's build ID (target_link_options below) hashes the unstripped library, whose debug
+#     info holds the NDK's absolute path. Stripping removes the debug info but keeps the ID, so
+#     two machines with their SDK in different places got different libraries. Leave the ID out.
 add_compile_options(
     "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
     "-ffile-prefix-map=${CMAKE_BINARY_DIR}=.build")
@@ -28,3 +31,4 @@ add_subdirectory(whisper.cpp)
 
 add_library(pebblewhisper SHARED whisper_jni.cpp)
 target_link_libraries(pebblewhisper whisper log)
+target_link_options(pebblewhisper PRIVATE "-Wl,--build-id=none")
